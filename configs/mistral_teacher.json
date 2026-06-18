@@ -1,0 +1,15 @@
+{
+  "teacher_model_id": "mistralai/Mistral-7B-Instruct-v0.3",
+  "local_model_dir": "models/mistral",
+  "temperature": 0.7,
+  "top_p": 0.9,
+  "max_new_tokens": 512,
+  "default_output": "data/mistral_teacher_cybersec.jsonl",
+  "seed_tasks": [
+    "Analyze a suspicious PowerShell encoded command.",
+    "Classify a web server log line for SQL injection risk.",
+    "Explain whether a package dependency pattern is suspicious.",
+    "Detect leaked secrets in a configuration snippet.",
+    "Triage a phishing email and list the privacy risks."
+  ]
+}

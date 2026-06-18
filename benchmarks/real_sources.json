@@ -1,0 +1,25 @@
+{
+  "sources": [
+    {
+      "name": "OWASP Benchmark Project",
+      "url": "https://owasp.org/www-project-benchmark/",
+      "description": "Open benchmark suites and scorecard tooling for automated application security testing tools."
+    },
+    {
+      "name": "OWASP BenchmarkJava",
+      "url": "https://github.com/OWASP-Benchmark/BenchmarkJava",
+      "description": "Runnable Java web application benchmark with exploitable test cases mapped to CWE categories."
+    },
+    {
+      "name": "NIST Software Assurance Reference Dataset",
+      "url": "https://samate.nist.gov/SARD/test-suites",
+      "description": "SARD test suites including Juliet cases used to evaluate static analysis tools."
+    },
+    {
+      "name": "NIST SAMATE",
+      "url": "https://www.nist.gov/itl/ssd/software-quality-group/samate",
+      "description": "NIST Software Assurance Metrics and Tool Evaluation program."
+    }
+  ],
+  "note": "The local benchmark cases are compact reproductions of common benchmark weakness families so the repository can compute precision, recall, and F1 without redistributing large upstream benchmark suites."
+}

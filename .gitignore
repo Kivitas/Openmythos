@@ -1,0 +1,94 @@
+# Openmythos - .gitignore
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg
+*.egg-info/
+*.egg-link
+.eggs/
+dist/
+build/
+sdist/
+wheels/
+.installed.cfg
+MANIFEST
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# PyInstaller
+*.spec
+openmythos.exe
+Openmythos.app/
+*.app/
+*.AppImage
+*.dmg
+*.deb
+*.rpm
+
+# Tests / Coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+.hypothesis/
+.tox/
+.nox/
+nosetests.xml
+
+# Linters
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.ruff_cache/
+.pyre/
+.pytype/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# macOS
+.DS_Store
+.DS_STORE
+
+# Environment / secrets
+.env
+
+# Model weights stay local.
+models/*
+
+# Training checkpoints
+checkpoints/
+
+# Logs
+*.log
+logs/
+
+# Generated benchmark results
+benchmarks/results/
+
+# Openmythos scan cache
+scan_cache/
+*.recovered
+runs/
+
+# Poetry lockfile (committed or not - excluded by default)
+poetry.lock
+
+# Cargo (Rust, if any)
+Cargo.lock
+target/

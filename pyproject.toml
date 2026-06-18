@@ -1,0 +1,100 @@
+[build-system]
+requires = ["poetry-core>=1.0.0"]
+build-backend = "poetry.core.masonry.api"
+
+
+[tool.poetry]
+name = "openmythos"
+version = "1.0"
+description = "Openmythos - a cybersecurity AI detection and multi-pass reasoning scanner"
+license = "Apache-2.0"
+authors = ["kivitas"]
+readme = "README.md"
+packages = [
+    { include = "mistral" },
+    { include = "mistral_scanner" },
+    { include = "openmythos" },
+]
+keywords = [
+    "artificial intelligence",
+    "ai detection",
+    "cybersecurity",
+    "threat detection",
+    "security analytics",
+    "deep learning",
+    "transformers",
+    "recurrent transformers",
+
+    "looped transformers",
+    "mixture of experts",
+    "multi-latent attention",
+    "grouped query attention",
+    "adaptive computation time",
+    "recurrent depth transformer",
+    "LTI stability",
+    "inference-time scaling",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Topic :: Security",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.10",
+]
+
+
+[tool.poetry.dependencies]
+python = ">=3.10,<4.0"
+torch = ">=2.1.0"
+transformers = ">=4.40.0"
+datasets = ">=2.18.0"
+sentencepiece = ">=0.1.99"
+accelerate = ">=0.30.0"
+safetensors = ">=0.4.3"
+huggingface-hub = ">=0.23.0"
+PyQt6 = ">=6.11.0"
+llama-cpp-python = ">=0.2.90"
+
+[tool.poetry.extras]
+flash = ["flash-attn"]
+
+[tool.poetry.dependencies.flash-attn]
+version = ">=2.8.3"
+optional = true
+
+
+[tool.poetry.group.lint.dependencies]
+black = ">=23.1,<27.0"
+ruff = ">=0.5.1,<0.15.9"
+
+
+[tool.poetry.group.test.dependencies]
+pytest = ">=8.1.1,<10.0.0"
+
+[tool.poetry.group.dev.dependencies]
+black = "*"
+ruff = "*"
+pytest = "*"
+
+[tool.ruff]
+line-length = 88
+
+[tool.black]
+target-version = ["py310"]
+line-length = 88
+include = '\.pyi?$'
+exclude = '''
+/(
+    \.git
+  | \.hg
+  | \.mypy_cache
+  | \.tox
+  | \.venv
+  | _build
+  | buck-out
+  | build
+  | dist
+  | docs
+)/
+'''

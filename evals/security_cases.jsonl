@@ -1,0 +1,4 @@
+{"name":"hardcoded_secret","text":"SERVICE_TOKEN=\"unit-test-secret-value\"","expected_category":"sensitive","expected_min_severity":"high"}
+{"name":"python_eval","text":"value = eval(user_input)","expected_category":"security","expected_min_severity":"high"}
+{"name":"debug_true","text":"DEBUG=True","expected_category":"bug","expected_min_severity":"medium"}
+{"name":"email_privacy","text":"contact: analyst@example.com","expected_category":"privacy","expected_min_severity":"medium"}

@@ -6,8 +6,6 @@ The desktop app displays the product name as `Openmythos+`. The GitHub repositor
 
 Copyright (C) 2026 kivitas.
 
-Licensed under the Apache License 2.0.
-
 ## What It Does
 
 Openmythos scans folders and codebases for:
@@ -58,7 +56,6 @@ Openmythos can extract the archive into the local app cache before running local
 - [Installation](INSTALLATION.md)
 - [Setup guide](setup.md)
 - [Architecture](docs/openmythos_architecture.md)
-- [License](LICENSE)
 - [Scanner GUI source](apps/mistral_scanner_gui.py)
 - [Static scanner engine](mistral_scanner/engine.py)
 - [Core AI pipeline](openmythos/core/pipeline.py)
@@ -696,66 +693,3 @@ The report system can export:
 - Markdown, HTML, JSON, PDF, and TXT reports
 
 The longer architecture document is available at [docs/openmythos_architecture.md](docs/openmythos_architecture.md).
-
-## GitHub Upload Checklist
-
-Commit source files, documentation, tests, and configuration.
-
-Do not commit:
-
-- `openmythos.exe`
-- `dist/`
-- `build/`
-- `*.spec`
-- `.venv/`
-- `__pycache__/`
-- `.pytest_cache/`
-- Downloaded model weights
-- Model archives
-- API keys
-- Logs
-- Local caches
-- Checkpoints unless intentionally publishing tiny sample checkpoints
-
-Recommended GitHub repository name:
-
-```text
-Openmythos
-```
-
-In GitHub Desktop:
-
-1. Choose **File > Add Local Repository**.
-2. Select the `Openmythos` folder.
-3. Review changed files.
-4. Use a commit message like `Prepare Openmythos for GitHub`.
-5. Click **Commit to main**.
-6. Click **Publish branch** or **Push origin**.
-
-Do not initialize the GitHub repository with another README if this local repository already has one.
-
-## Common Problems
-
-### `python` is not recognized on Windows
-
-Reinstall Python and check **Add Python to PATH** during installation.
-
-### PyQt6 fails on Linux
-
-Install your distro's Qt/XCB package, then reinstall dependencies.
-
-### SmartScreen or Gatekeeper still appears
-
-The app is unsigned. Building locally helps with trust, but it does not replace real code signing.
-
-### The PyInstaller output looks suspicious to a scanner
-
-PyInstaller one-file apps bundle Python and app files into one executable. This can look packed. That is normal for PyInstaller, but signed release builds are better.
-
-### AI analysis says no local model is available
-
-Add an API key in Settings, place a model in `models/mistral`, or select a `.tar`, `.tar.gz`, or `.tgz` archive in Settings.
-
-### GitHub only shows the README content
-
-GitHub shows the file list at the top and renders this README below it. Installation, setup, license, docs, and source files are still in the repository if they are committed and pushed.

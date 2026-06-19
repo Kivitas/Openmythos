@@ -100,64 +100,133 @@ cd Openmythos
 
 ## Windows Setup
 
-Open Command Prompt in the project folder, then run:
+### Step 1: Open Command Prompt
+
+Open the extracted `Openmythos` folder in File Explorer.
+
+Click the address bar at the top of File Explorer, type:
+
+```text
+cmd
+```
+
+Then press **Enter**. Command Prompt should open inside the project folder.
+
+If Command Prompt opens somewhere else, copy the full folder path from File Explorer and run:
+
+```bat
+cd /d "C:\Users\YourName\Downloads\Openmythos"
+```
+
+Replace the example path with the real folder path on your computer. Keep the quotation marks if the path contains spaces.
+
+### Step 2: Create The Python Environment
+
+Paste this into Command Prompt:
 
 ```bat
 python -m venv .venv
 .venv\Scripts\activate
 python -m pip install --upgrade pip
+```
+
+After activation, the command line usually starts with `(.venv)`.
+
+### Step 3: Install Requirements
+
+For the full local AI build, paste:
+
+```bat
 python -m pip install -r requirements.txt
 python -m pip install -r requirements-exe.txt
 ```
 
-Run from source:
+For a smaller build that only supports static scanning and API providers, paste this instead:
+
+```bat
+python -m pip install -r requirements-light.txt
+python -m pip install -r requirements-exe.txt
+```
+
+### Step 4: Test The App Before Building
+
+Run:
 
 ```bat
 python apps\mistral_scanner_gui.py
 ```
 
-Build your own Windows executable:
+If the GUI opens, close it before building.
+
+### Step 5: Build The Windows EXE
+
+Full build:
 
 ```bat
 python scripts\build_desktop.py
 ```
 
-The build output is:
+Lightweight build:
+
+```bat
+set OPENMYTHOS_LIGHTWEIGHT_EXE=1
+python scripts\build_desktop.py
+```
+
+### Step 6: Open The Built EXE
+
+The Windows executable is created in the project root:
 
 ```text
 openmythos.exe
 ```
 
+Double-click `openmythos.exe` to test it. If Windows shows an unknown publisher warning, that is expected for a self-built unsigned app.
+
 If the app is open while rebuilding, close it first and run the build command again.
 
 ## macOS Setup
 
-Open Terminal in the project folder, then run:
+### Step 1: Open Terminal In The Project Folder
+
+Open the extracted `Openmythos` folder in Finder.
+
+Right-click the folder and choose **New Terminal at Folder**.
+
+If Terminal opens somewhere else, run:
+
+```bash
+cd "/Users/yourname/Downloads/Openmythos"
+```
+
+Replace the example path with the real folder path on your Mac. Keep the quotation marks if the path contains spaces.
+
+### Step 2: Create The Python Environment
+
+Paste this into Terminal:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install --upgrade pip
+```
+
+After activation, the command line usually starts with `(.venv)`.
+
+### Step 3: Install Requirements
+
+For the full local AI build, paste:
+
+```bash
 python3 -m pip install -r requirements.txt
 python3 -m pip install -r requirements-exe.txt
 ```
 
-Run from source:
+For a smaller build that only supports static scanning and API providers, paste this instead:
 
 ```bash
-python3 apps/mistral_scanner_gui.py
-```
-
-Build your own macOS app:
-
-```bash
-python3 scripts/build_desktop.py
-```
-
-The build output is:
-
-```text
-dist/Openmythos.app
+python3 -m pip install -r requirements-light.txt
+python3 -m pip install -r requirements-exe.txt
 ```
 
 Apple Silicon users should use a native arm64 Python. If a dependency needs compilation, install Xcode command line tools:
@@ -166,11 +235,61 @@ Apple Silicon users should use a native arm64 Python. If a dependency needs comp
 xcode-select --install
 ```
 
+### Step 4: Test The App Before Building
+
+Run:
+
+```bash
+python3 apps/mistral_scanner_gui.py
+```
+
+If the GUI opens, close it before building.
+
+### Step 5: Build The macOS App
+
+Full build:
+
+```bash
+python3 scripts/build_desktop.py
+```
+
+Lightweight build:
+
+```bash
+OPENMYTHOS_LIGHTWEIGHT_EXE=1 python3 scripts/build_desktop.py
+```
+
+### Step 6: Open The Built App
+
+The macOS app bundle is created here:
+
+```text
+dist/Openmythos.app
+```
+
+Open it from Finder, or run:
+
+```bash
+open dist/Openmythos.app
+```
+
 macOS may still warn about unsigned apps. Right-click and choose **Open**, or run from source.
 
 ## Linux Setup
 
-Install Python and Qt/XCB support first.
+### Step 1: Open A Terminal
+
+Open Terminal in the extracted `Openmythos` folder.
+
+If Terminal opens somewhere else, run:
+
+```bash
+cd "/home/yourname/Downloads/Openmythos"
+```
+
+Replace the example path with the real folder path on your computer.
+
+### Step 2: Install Python And Qt/XCB Support
 
 Debian or Ubuntu:
 
@@ -191,32 +310,70 @@ Arch:
 sudo pacman -S python python-pip xcb-util-cursor
 ```
 
-Create the environment and install dependencies:
+### Step 3: Create The Python Environment
+
+Paste this into Terminal:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install --upgrade pip
+```
+
+After activation, the command line usually starts with `(.venv)`.
+
+### Step 4: Install Requirements
+
+For the full local AI build, paste:
+
+```bash
 python3 -m pip install -r requirements.txt
 python3 -m pip install -r requirements-exe.txt
 ```
 
-Run from source:
+For a smaller build that only supports static scanning and API providers, paste this instead:
+
+```bash
+python3 -m pip install -r requirements-light.txt
+python3 -m pip install -r requirements-exe.txt
+```
+
+### Step 5: Test The App Before Building
+
+Run:
 
 ```bash
 python3 apps/mistral_scanner_gui.py
 ```
 
-Build your own Linux executable:
+If the GUI opens, close it before building.
+
+### Step 6: Build The Linux Executable
+
+Full build:
 
 ```bash
 python3 scripts/build_desktop.py
 ```
 
-The build output is:
+Lightweight build:
+
+```bash
+OPENMYTHOS_LIGHTWEIGHT_EXE=1 python3 scripts/build_desktop.py
+```
+
+### Step 7: Run The Built Executable
+
+The Linux executable is created here:
 
 ```text
 dist/openmythos
+```
+
+Run it with:
+
+```bash
+./dist/openmythos
 ```
 
 Linux does not use `.exe`. AppImage, Flatpak, `.deb`, and `.rpm` packaging are separate steps.
@@ -242,13 +399,13 @@ Use the lightweight profile if you only want static scanning and API providers. 
 
 ## Build Modes
 
-Full build:
+Use full build when you want local model support bundled into the app:
 
 ```bash
 python scripts/build_desktop.py
 ```
 
-Lightweight build without bundling Torch and Transformers:
+Use lightweight build when you want a smaller executable for static scanning and API-provider scanning:
 
 Windows CMD:
 

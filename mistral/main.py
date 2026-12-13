@@ -11,7 +11,7 @@ import torch.nn.functional as F
 try:
     from flash_attn import flash_attn_func
     _HAS_FLASH_ATTN = True
-except ImportError:
+except (ImportError, OSError):
     _HAS_FLASH_ATTN = False
 
 
@@ -43,6 +43,48 @@ class MistralConfig:
     moe_router_temperature: float = 0.7
     moe_shared_expert_init: float = -0.35
 
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        positive_dimensions = (
+            "vocab_size", "dim", "n_heads", "n_kv_heads", "max_seq_len",
+            "max_loop_iters", "kv_lora_rank", "q_lora_rank", "qk_rope_head_dim",
+            "v_head_dim", "n_experts", "n_experts_per_tok", "expert_dim", "lora_rank",
+        )
+        nonnegative_dimensions = (
+            "prelude_layers", "coda_layers", "n_shared_experts", "max_output_tokens",
+            "qk_nope_head_dim",
+        )
+        for names, minimum in ((positive_dimensions, 1), (nonnegative_dimensions, 0)):
+            for name in names:
+                value = getattr(self, name)
+                if type(value) is not int or value < minimum:
+                    raise ValueError(f"{name} must be an integer greater than or equal to {minimum}")
+
+        if self.attn_type not in ("gqa", "mistral_latent"):
+            raise ValueError("attn_type must be 'gqa' or 'mistral_latent'")
+        if self.attn_type == "gqa":
+            if self.n_heads % self.n_kv_heads:
+                raise ValueError("n_heads must be divisible by n_kv_heads for GQA")
+            if self.dim % (2 * self.n_heads):
+                raise ValueError("dim must be divisible by twice n_heads for GQA RoPE")
+        if self.qk_rope_head_dim % 2:
+            raise ValueError("qk_rope_head_dim must be even")
+        if self.n_experts_per_tok > self.n_experts:
+            raise ValueError("n_experts_per_tok cannot exceed n_experts")
+
+        for name in ("act_threshold", "rope_theta", "dropout", "moe_router_temperature", "moe_shared_expert_init"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"{name} must be a finite number")
+        if not 0 < self.act_threshold <= 1:
+            raise ValueError("act_threshold must be greater than 0 and at most 1")
+        if not 0 <= self.dropout <= 1:
+            raise ValueError("dropout must be between 0 and 1")
+        if self.rope_theta <= 0 or self.moe_router_temperature <= 0:
+            raise ValueError("rope_theta and moe_router_temperature must be positive")
+
 
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
@@ -51,8 +93,9 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        rms = x.pow(2).mean(-1, keepdim=True).add(self.eps).rsqrt()
-        return x * rms * self.weight
+        values = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
+        rms = values.square().mean(-1, keepdim=True).add(self.eps).rsqrt()
+        return (values * rms).to(x.dtype) * self.weight
 
 
 def precompute_rope_freqs(dim: int, max_len: int, theta: float = 500000.0) -> torch.Tensor:
@@ -63,8 +106,12 @@ def precompute_rope_freqs(dim: int, max_len: int, theta: float = 500000.0) -> to
 
 
 def apply_rope(x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
-    xc = torch.view_as_complex(x.float().reshape(*x.shape[:-1], -1, 2))
-    return torch.view_as_real(xc * freqs_cis.unsqueeze(0).unsqueeze(2)).flatten(-2).to(x.dtype)
+    freqs = freqs_cis.unsqueeze(0).unsqueeze(2)
+    even = x[..., ::2]
+    odd = x[..., 1::2]
+    rotated_even = even * freqs.real - odd * freqs.imag
+    rotated_odd = odd * freqs.real + even * freqs.imag
+    return torch.stack((rotated_even, rotated_odd), dim=-1).flatten(-2).to(x.dtype)
 
 
 class GQAttention(nn.Module):
@@ -100,13 +147,19 @@ class GQAttention(nn.Module):
                 k = torch.cat([kv_cache[cache_key]["k"], k], dim=1)
                 v = torch.cat([kv_cache[cache_key]["v"], v], dim=1)
             kv_cache[cache_key] = {"k": k.detach(), "v": v.detach()}
-        if _HAS_FLASH_ATTN:
-            orig = q.dtype
-            q, k, v = q.to(torch.bfloat16), k.to(torch.bfloat16), v.to(torch.bfloat16)
+        # Keep masks on SDPA so caller-supplied and cached masks retain their semantics.
+        if (
+            _HAS_FLASH_ATTN
+            and q.is_cuda
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and self.head_dim <= 256
+            and mask is None
+            and torch.cuda.get_device_capability(q.device)[0] >= 8
+        ):
             out = flash_attn_func(q, k, v,
                                   dropout_p=self.dropout_p if self.training else 0.0,
-                                  causal=mask is not None)
-            out = out.to(orig).contiguous().view(B, T, -1)
+                                  causal=False)
+            out = out.contiguous().view(B, T, -1)
         else:
             k = k.repeat_interleave(self.groups, dim=2)
             v = v.repeat_interleave(self.groups, dim=2)
@@ -169,7 +222,11 @@ class MistralLatentAttention(nn.Module):
             if cache_key in kv_cache:
                 c_kv   = torch.cat([kv_cache[cache_key]["c_kv"],   c_kv],   dim=1)
                 k_rope = torch.cat([kv_cache[cache_key]["k_rope"], k_rope], dim=1)
-            kv_cache[cache_key] = {"c_kv": c_kv.detach(), "k_rope": k_rope.detach()}
+                cached_latent = c_kv.detach()
+            else:
+                # The projection slice would keep the unsliced key projection alive.
+                cached_latent = c_kv.detach().clone(memory_format=torch.contiguous_format)
+            kv_cache[cache_key] = {"c_kv": cached_latent, "k_rope": k_rope.detach()}
         S  = c_kv.shape[1]
         kv = self.kv_up(self.kv_norm(c_kv)).view(
             B, S, self.n_heads, self.qk_nope_dim + self.v_dim)
@@ -374,13 +431,18 @@ class RecurrentBlock(nn.Module):
         n_loops: Optional[int] = None,
         kv_cache: Optional[dict] = None,
     ) -> torch.Tensor:
+        cached_depth = 0 if kv_cache is None else sum(
+            key.startswith("recurrent_shared_") for key in kv_cache
+        )
         if n_loops is None:
-            n_loops = (
+            n_loops = cached_depth or (
                 int(torch.randint(1, self.cfg.max_loop_iters + 1, (1,), device=h.device).item())
                 if self.training
                 else self.cfg.max_loop_iters
             )
         n_loops = max(1, min(int(n_loops), self.cfg.max_loop_iters))
+        if cached_depth and n_loops != cached_depth:
+            raise ValueError("n_loops must remain constant when reusing a KV cache")
 
         B, T, D = h.shape
         halted       = torch.zeros(B, T, device=h.device, dtype=torch.bool)
@@ -414,12 +476,13 @@ class RecurrentBlock(nn.Module):
             remainder = (1.0 - cumulative_p).clamp(min=0.0) * still_running.float()
             h_out = h_out + remainder.unsqueeze(-1) * h
 
-        return h_out
+        return h_out.to(h.dtype)
 
 
 class Mistral(nn.Module):
     def __init__(self, cfg: MistralConfig):
         super().__init__()
+        cfg.validate()
         self.cfg   = cfg
         self.embed = nn.Embedding(cfg.vocab_size, cfg.dim)
 
@@ -443,6 +506,20 @@ class Mistral(nn.Module):
         self.head.weight = self.embed.weight
         return result
 
+    def _apply(self, fn, recurse: bool = True):
+        rotary_buffers = (self.freqs_cis, self.freqs_cis_mistral_latent)
+
+        def convert(tensor):
+            if all(tensor is not buffer for buffer in rotary_buffers):
+                return fn(tensor)
+            # Apply device moves while preserving both phases across real dtype casts.
+            parts = fn(torch.view_as_real(tensor))
+            if parts.dtype in (torch.float16, torch.bfloat16):
+                return tensor.to(parts.device)
+            return torch.view_as_complex(parts)
+
+        return super()._apply(convert, recurse=recurse)
+
     def _init_weights(self) -> None:
         for m in self.modules():
             if isinstance(m, nn.Linear):
@@ -454,9 +531,20 @@ class Mistral(nn.Module):
                 m.reset_parameters()
 
     @staticmethod
-    def _causal_mask(seq_len: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        mask = torch.full((1, 1, seq_len, seq_len), float("-inf"), device=device, dtype=dtype)
-        return torch.triu(mask, diagonal=1)
+    def _causal_mask(seq_len: int, device: torch.device, dtype: torch.dtype, prefix_len: int = 0) -> torch.Tensor:
+        shape = (1, 1, seq_len, prefix_len + seq_len)
+        mask = torch.full(shape, float("-inf"), device=device, dtype=dtype)
+        return torch.triu(mask, diagonal=prefix_len + 1)
+
+    def _validate_input(self, input_ids: torch.Tensor, start_pos: int) -> int:
+        if input_ids.ndim != 2 or not input_ids.numel():
+            raise ValueError("input_ids must have shape (batch, sequence) with a nonempty batch and sequence")
+        if type(start_pos) is not int or start_pos < 0:
+            raise ValueError("start_pos must be a nonnegative integer")
+        seq_len = input_ids.shape[1]
+        if start_pos + seq_len > self.cfg.max_seq_len:
+            raise ValueError(f"Input ending at position {start_pos + seq_len} exceeds max_seq_len={self.cfg.max_seq_len}")
+        return seq_len
 
     def forward(
         self,
@@ -465,7 +553,7 @@ class Mistral(nn.Module):
         kv_cache: Optional[dict] = None,
         start_pos: int = 0,
     ) -> torch.Tensor:
-        T      = input_ids.shape[1]
+        T      = self._validate_input(input_ids, start_pos)
         device = input_ids.device
         x      = self.embed(input_ids)
 
@@ -475,18 +563,32 @@ class Mistral(nn.Module):
             else self.freqs_cis
         )[start_pos : start_pos + T]
 
-        mask = self._causal_mask(T, device, x.dtype) if T > 1 else None
+        prefix_len = start_pos if kv_cache is not None else 0
+        if kv_cache is not None:
+            entry = kv_cache.get("recurrent_shared_0")
+            key = "c_kv" if self.cfg.attn_type == "mistral_latent" else "k"
+            cached = entry.get(key) if entry is not None else None
+            expected_shape = (input_ids.shape[0], prefix_len)
+            actual_shape = cached.shape[:2] if cached is not None else (input_ids.shape[0], 0)
+            if actual_shape != expected_shape:
+                raise ValueError("start_pos and input batch must match the KV cache")
 
+        mask = self._causal_mask(T, device, x.dtype, prefix_len) if T > 1 else None
+
+        working_cache = kv_cache.copy() if kv_cache is not None else None
         for i, layer in enumerate(self.prelude):
-            x = layer(x, freqs_cis, mask, kv_cache, cache_key=f"prelude_{i}")
+            x = layer(x, freqs_cis, mask, working_cache, cache_key=f"prelude_{i}")
 
         e = x
-        x = self.recurrent(x, e, freqs_cis, mask, n_loops, kv_cache)
+        x = self.recurrent(x, e, freqs_cis, mask, n_loops, working_cache)
 
         for i, layer in enumerate(self.coda):
-            x = layer(x, freqs_cis, mask, kv_cache, cache_key=f"coda_{i}")
+            x = layer(x, freqs_cis, mask, working_cache, cache_key=f"coda_{i}")
 
-        return self.head(self.norm(x))
+        logits = self.head(self.norm(x))
+        if kv_cache is not None:
+            kv_cache.update(working_cache)
+        return logits
 
     @torch.no_grad()
     def generate(
@@ -498,33 +600,45 @@ class Mistral(nn.Module):
         top_k: int = 50,
         top_p: float = 0.95,
     ) -> torch.Tensor:
-        """Auto-regressive generation with nucleus + top-k sampling."""
+        """Generate up to the output and context limits, using greedy decoding at zero temperature."""
         kv_cache: dict = {}
-        prompt_len = input_ids.shape[1]
+        prompt_len = self._validate_input(input_ids, 0)
+        if type(max_new_tokens) is not int or max_new_tokens < 0:
+            raise ValueError("max_new_tokens must be a nonnegative integer")
+        if not math.isfinite(temperature) or temperature < 0:
+            raise ValueError("temperature must be a finite nonnegative number")
+        if type(top_k) is not int or top_k < 0:
+            raise ValueError("top_k must be a nonnegative integer")
+        if not 0 <= top_p <= 1:
+            raise ValueError("top_p must be between 0 and 1")
+        max_new_tokens = min(max_new_tokens, self.cfg.max_output_tokens, self.cfg.max_seq_len - prompt_len)
 
         for step in range(max_new_tokens):
             cur_ids   = input_ids if step == 0 else input_ids[:, -1:]
             start_pos = 0 if step == 0 else prompt_len + step - 1
             logits    = self.forward(cur_ids, n_loops=n_loops,
                                      kv_cache=kv_cache, start_pos=start_pos)
-            logits    = logits[:, -1, :] / max(temperature, 1e-5)
+            logits    = logits[:, -1, :].float()
+            if temperature == 0:
+                next_tok = logits.argmax(dim=-1, keepdim=True)
+            else:
+                logits = (logits - logits.amax(dim=-1, keepdim=True)) / max(temperature, 1e-5)
+                if top_k > 0:
+                    v, _ = logits.topk(min(top_k, logits.size(-1)))
+                    logits[logits < v[:, -1:]] = float("-inf")
 
-            if top_k > 0:
-                v, _ = logits.topk(min(top_k, logits.size(-1)))
-                logits[logits < v[:, -1:]] = float("-inf")
+                if 0.0 < top_p < 1.0:
+                    sorted_logits, sorted_idx = torch.sort(logits, descending=True)
+                    sorted_probs = F.softmax(sorted_logits, dim=-1)
+                    cumprobs = torch.cumsum(sorted_probs, dim=-1)
+                    remove = cumprobs > top_p
+                    remove[:, 1:] = remove[:, :-1].clone()
+                    remove[:, 0] = False
+                    sorted_logits[remove] = float("-inf")
+                    logits = torch.zeros_like(logits).scatter_(1, sorted_idx, sorted_logits)
 
-            if 0.0 < top_p < 1.0:
-                sorted_logits, sorted_idx = torch.sort(logits, descending=True)
-                sorted_probs = F.softmax(sorted_logits, dim=-1)
-                cumprobs = torch.cumsum(sorted_probs, dim=-1)
-                remove = cumprobs > top_p
-                remove[:, 1:] = remove[:, :-1].clone()
-                remove[:, 0] = False
-                sorted_logits[remove] = float("-inf")
-                logits = torch.zeros_like(logits).scatter_(1, sorted_idx, sorted_logits)
-
-            probs    = F.softmax(logits, dim=-1)
-            next_tok = torch.multinomial(probs, num_samples=1)
+                probs = F.softmax(logits, dim=-1)
+                next_tok = torch.multinomial(probs, num_samples=1)
             input_ids = torch.cat([input_ids, next_tok], dim=1)
 
         return input_ids

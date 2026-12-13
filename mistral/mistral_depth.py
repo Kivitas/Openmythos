@@ -6,6 +6,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from mistral.main import RMSNorm
+
 @dataclass
 class MistralDepthConfig:
     vocab_size: int = 32000
@@ -27,17 +29,6 @@ class MistralDepthConfig:
     moe_n_groups: int = 1
     moe_topk_groups: int = 1
     moe_route_scale: float = 1.0
-
-class RMSNorm(nn.Module):
-
-    def __init__(self, dim: int, eps: float=1e-06) -> None:
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        rms = x.pow(2).mean(-1, keepdim=True).add(self.eps).rsqrt()
-        return x * rms * self.weight
 
 class RotaryEmbedding(nn.Module):
 
@@ -65,7 +56,7 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat([-x[..., half:], x[..., :half]], dim=-1)
 
 def apply_rotary_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    return x * cos + _rotate_half(x) * sin
+    return (x * cos + _rotate_half(x) * sin).to(x.dtype)
 
 class MistralExpert(nn.Module):
 
@@ -270,9 +261,13 @@ class MistralDepthModel(nn.Module):
                 nn.init.kaiming_uniform_(m.weight, a=math.sqrt(5))
 
     def forward(self, input_ids: torch.Tensor, labels: Optional[torch.Tensor]=None) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        B, T = input_ids.shape
+        if input_ids.ndim != 2 or not input_ids.numel():
+            raise ValueError('input_ids must have a nonempty batch and sequence.')
+        T = input_ids.shape[1]
         if T > self.cfg.max_seq_len:
             raise ValueError(f'Sequence length {T} exceeds max_seq_len={self.cfg.max_seq_len}.')
+        if labels is not None and labels.shape != input_ids.shape:
+            raise ValueError('labels must have the same shape as input_ids.')
         x = self.embed(input_ids)
         cos, sin = self.rope(T)
         depth_k_cache: List[torch.Tensor] = []
@@ -288,7 +283,14 @@ class MistralDepthModel(nn.Module):
         logits = self.lm_head(x)
         loss: Optional[torch.Tensor] = None
         if labels is not None:
-            lm_loss = F.cross_entropy(logits.view(-1, self.cfg.vocab_size), labels.view(-1), ignore_index=-100)
+            token_count = labels.ne(-100).sum().clamp_min(1)
+            loss_logits = logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
+            lm_loss = F.cross_entropy(
+                loss_logits.reshape(-1, self.cfg.vocab_size),
+                labels.reshape(-1),
+                ignore_index=-100,
+                reduction='sum',
+            ) / token_count
             if balance_losses and self.cfg.moe_balance_alpha > 0.0:
                 avg_balance = torch.stack(balance_losses).mean()
                 loss = lm_loss + self.cfg.moe_balance_alpha * avg_balance

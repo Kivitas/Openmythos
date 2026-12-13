@@ -1,7 +1,7 @@
 # Installation
 
 > [!IMPORTANT]
-> To run the AI analysis features completely, use a local **Mistral-family 7B+ model** in `models/mistral`, select a `.tar`, `.tar.gz`, or `.tgz` model archive in Settings, or use an **API key** from Gemini, OpenAI, Mistral, or Anthropic.
+> To run the AI analysis features completely, use a local **Mistral-family 7B+ model** in `models/mistral`, select a `.tar`, `.tar.gz`, or `.tgz` model archive in Settings, or use an **API key** from Gemini, OpenAI, Mistral, Anthropic, or OpenRouter.
 
 ## Why You Build It Yourself
 
@@ -91,9 +91,13 @@ python apps\mistral_scanner_gui.py
 - If the app is open while rebuilding, close it and run the build command again.
 - Static scanning works without an API key or local model.
 - AI chat and multi-pass AI analysis require either a configured API key, a local Hugging Face-compatible model folder, or a selected model archive.
-- Later scans reuse SHA-256 file-cache entries and rescan changed files only.
+- Later scans reuse cached findings for unchanged files and rescan when files or relevant settings change.
 
 ## Dependency Profiles
+
+For a command-line install without Qt or a model runtime, run `python -m pip install .`
+from the checkout, then run `openmythos-scan --help`. The package provides optional
+`desktop`, `local`, `gguf`, and `training` extras.
 
 Full local AI install:
 
@@ -261,9 +265,11 @@ $env:MISTRAL_TOKENIZER_MODEL_ID="mistralai/Mistral-7B-Instruct-v0.3"
 
 ## 5. Provider API Keys
 
-In the GUI settings, you can use OpenAI, Anthropic, Gemini, or Mistral API keys. If the Local provider is selected but no local model files or selected model archive are found, Deep Scan automatically falls back to the first saved API key.
+In **Settings**, choose OpenAI, Anthropic, Gemini, Mistral, or OpenRouter and select a current recommendation or enter an available model ID. OpenRouter supports `openrouter/auto` and a refreshable model catalog.
 
-You can enter keys in the GUI settings. If you choose to save them, Windows builds use DPAPI encryption when available. Environment variables are supported too, but keep real values on your own machine and never commit them.
+You can supply a runtime key with `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `MISTRAL_API_KEY`, or `OPENROUTER_API_KEY`. Environment keys are never written to settings. To persist manually entered keys, enable key saving. Windows uses DPAPI. On other platforms, keep the settings file and its owner-only `.credentials.key` together and private.
+
+Enable AI analysis explicitly to send sanitized finding evidence to your chosen model. Select Local if project data must stay on the machine.
 
 ## 6. Custom Recurrent Cybersecurity Training
 
@@ -314,7 +320,7 @@ openmythos.exe
 
 On macOS, open `dist/Openmythos.app`. On Linux, run `dist/openmythos`.
 
-The GUI lets users pick a folder and scan for bugs, security problems, privacy patterns, secrets, suspicious dependency behavior, and unsafe code patterns. The scanner can run rule-only on low-end PCs or use the multi-pass Openmythos pipeline with Local, OpenAI, Anthropic, Gemini, or Mistral providers.
+The GUI lets users pick a folder and scan for bugs, security problems, privacy patterns, secrets, suspicious dependency behavior, and unsafe code patterns. The scanner can run rule-only on low-end PCs or use the multi-pass Openmythos pipeline with Local, OpenAI, Anthropic, Gemini, Mistral, or OpenRouter providers.
 
 Local model loading prioritizes NVIDIA CUDA and AMD ROCm first, then Intel XPU, NPU/OpenVINO, DirectML, and CPU.
 

@@ -497,12 +497,160 @@ class TestAttnTypeSwap:
         ids = torch.randint(0, 200, (1, T))
         cache_gqa, cache_mistral_latent = ({}, {})
         with torch.no_grad():
-            Mistral(gqa_cfg())(ids, kv_cache=cache_gqa)
-            Mistral(mistral_latent_cfg())(ids, kv_cache=cache_mistral_latent)
+            Mistral(gqa_cfg()).eval()(ids, kv_cache=cache_gqa)
+            Mistral(mistral_latent_cfg(kv_lora_rank=8)).eval()(ids, kv_cache=cache_mistral_latent)
 
         def cache_bytes(cache):
-            return sum((t.numel() * t.element_size() for entry in cache.values() for t in entry.values()))
+            return sum(t.untyped_storage().nbytes() for entry in cache.values() for t in entry.values())
         assert cache_bytes(cache_mistral_latent) < cache_bytes(cache_gqa)
+
+
+@pytest.mark.parametrize("make_config", [gqa_cfg, mistral_latent_cfg])
+def test_chunked_cached_inference_matches_full_sequence(make_config):
+    cfg = make_config(kv_lora_rank=15)
+    model = Mistral(cfg).eval()
+    ids = torch.randint(0, cfg.vocab_size, (2, 8))
+    cache = {}
+    with torch.inference_mode():
+        full = model(ids)
+        prefill = model(ids[:, :3], kv_cache=cache)
+        chunk = model(ids[:, 3:7], start_pos=3, kv_cache=cache)
+        final_token = model(ids[:, 7:], start_pos=7, kv_cache=cache)
+    torch.testing.assert_close(torch.cat((prefill, chunk, final_token), dim=1), full)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_inference_preserves_rope_and_output_dtype(dtype):
+    cfg = mistral_latent_cfg(kv_lora_rank=15)
+    model = Mistral(cfg).eval()
+    original_frequencies = model.freqs_cis_mistral_latent.clone()
+    model.to(dtype=dtype)
+    ids = torch.randint(0, cfg.vocab_size, (1, 3))
+    with torch.inference_mode():
+        output = model(ids)
+    assert output.dtype == dtype
+    assert torch.isfinite(output).all()
+    torch.testing.assert_close(model.freqs_cis_mistral_latent, original_frequencies)
+
+
+def test_generation_respects_limits_and_zero_temperature():
+    cfg = gqa_cfg(max_seq_len=5, max_output_tokens=2)
+    model = Mistral(cfg).eval()
+    prompt = torch.tensor([[1, 2]])
+    with torch.inference_mode():
+        expected = model(prompt)[:, -1].argmax(dim=-1)
+        result = model.generate(prompt, max_new_tokens=50, temperature=0)
+    assert result.shape == (1, 4)
+    torch.testing.assert_close(result[:, 2], expected)
+    assert model.generate(result, max_new_tokens=50).shape == (1, 5)
+
+
+def test_forward_reports_context_and_cache_errors():
+    model = Mistral(gqa_cfg(max_seq_len=3)).eval()
+    with pytest.raises(ValueError, match="max_seq_len=3"):
+        model(torch.ones((1, 4), dtype=torch.long))
+    with pytest.raises(ValueError, match="match the KV cache"):
+        model(torch.ones((1, 1), dtype=torch.long), kv_cache={}, start_pos=1)
+
+
+def test_cache_remains_usable_after_loop_depth_error():
+    model = Mistral(gqa_cfg()).eval()
+    first, second = torch.tensor([[1]]), torch.tensor([[2]])
+    cache = {}
+    with torch.inference_mode():
+        model(first, n_loops=1, kv_cache=cache)
+        with pytest.raises(ValueError, match="n_loops must remain constant"):
+            model(second, n_loops=2, start_pos=1, kv_cache=cache)
+        for entry in cache.values():
+            assert entry["k"].shape[1] == 1
+        result = model(second, start_pos=1, kv_cache=cache)
+        expected = model(torch.cat((first, second), dim=1), n_loops=1)[:, -1:]
+    torch.testing.assert_close(result, expected)
+
+
+@pytest.mark.parametrize(
+    "override, message",
+    [
+        ({"attn_type": "invalid"}, "attn_type"),
+        ({"max_loop_iters": 0}, "max_loop_iters"),
+        ({"n_kv_heads": 3}, "n_heads.*divisible"),
+        ({"dropout": float("nan")}, "dropout"),
+    ],
+)
+def test_config_rejects_invalid_model_parameters(override, message):
+    with pytest.raises(ValueError, match=message):
+        gqa_cfg(**override)
+
+
+def test_config_file_checks_structure_and_typos(tmp_path):
+    from mistral.config_io import load_config, save_config
+
+    path = tmp_path / "config.json"
+    cfg = gqa_cfg()
+    assert load_config(save_config(cfg, path)) == cfg
+    path.write_text('{"dropuot": 0.1}', encoding="utf-8")
+    with pytest.raises(ValueError, match="config.json.*dropuot"):
+        load_config(path)
+    path.write_text("null", encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON object"):
+        load_config(path)
+
+
+def test_checkpoint_order_and_legacy_payload(tmp_path):
+    from mistral.checkpointing import build_model_from_checkpoint, latest_checkpoint, save_model_checkpoint
+    from mistral.config_io import config_to_dict
+
+    cfg = gqa_cfg()
+    model = Mistral(cfg)
+    save_model_checkpoint(tmp_path / "step_9.pt", model, cfg, 9)
+    legacy = tmp_path / "step_10.pt"
+    torch.save({"state_dict": model.state_dict(), "config": config_to_dict(cfg)}, legacy)
+    (tmp_path / "step_latest.pt").touch()
+    (tmp_path / "step_200.pt").mkdir()
+
+    assert latest_checkpoint(tmp_path) == legacy
+    loaded, loaded_cfg, _ = build_model_from_checkpoint(legacy)
+    assert loaded_cfg == cfg
+    assert loaded.head.weight is loaded.embed.weight
+    torch.testing.assert_close(loaded.embed.weight, model.embed.weight)
+
+
+def test_failed_checkpoint_save_preserves_original(tmp_path, monkeypatch):
+    from mistral.checkpointing import save_model_checkpoint
+
+    cfg = gqa_cfg()
+    model = Mistral(cfg)
+    path = save_model_checkpoint(tmp_path / "step_1.pt", model, cfg, 1)
+    original = path.read_bytes()
+
+    def interrupted_save(payload, handle):
+        handle.write(b"incomplete")
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(torch, "save", interrupted_save)
+    with pytest.raises(OSError, match="interrupted"):
+        save_model_checkpoint(path, model, cfg, 1)
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == original
+
+
+def test_depth_model_handles_ignored_labels_and_noncontiguous_inputs():
+    from mistral.mistral_depth import MistralDepthConfig, MistralDepthModel
+
+    cfg = MistralDepthConfig(
+        vocab_size=32, d_model=16, n_layers=2, n_heads_q=4, n_heads_kv=2,
+        head_dim=4, n_routed_experts=2, n_activated_experts=1, expert_hidden_dim=8,
+        max_seq_len=4,
+    )
+    model = MistralDepthModel(cfg).eval()
+    ids = torch.tensor([[1, 2], [3, 4], [5, 6]]).T
+    labels = torch.full((3, 2), -100).T
+    logits, loss = model(ids, labels=labels)
+    assert logits.shape == (2, 3, 32)
+    assert loss == 0
+    loss.backward()
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '--verbose'])
 

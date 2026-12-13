@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from openmythos.core.cache import load_cached, save_cached
+from openmythos.core.evidence import MAX_PROMPT_FINDINGS, prepare_findings, safe_text
 from openmythos.core.memory_engine import MemoryEngine
 from openmythos.core.prompts import (
     PIPELINE_STAGES,
@@ -24,11 +26,6 @@ STRATEGY_LIMITS = {
     "Research": 60,
     "Recursive": 100,
 }
-
-# Confidence threshold above which a finding is considered resolved and dropped
-# from subsequent cycle prompts.
-_FINDING_RESOLVED_THRESHOLD = 0.85
-
 
 @dataclass
 class StageResult:
@@ -52,13 +49,12 @@ class PipelineConfig:
     max_tokens: int = 900
     temperature: float = 0.2
     use_cache: bool = True
-    use_stage_budgets: bool = True   # Use per-stage token/temperature tables
+    use_stage_budgets: bool = True
 
     def normalized_cycles(self, findings: list[dict] | None = None) -> int:
         rows = findings or []
         total = len(rows)
         high = sum(1 for item in rows if item.get("severity") in {"critical", "high"})
-        medium = sum(1 for item in rows if item.get("severity") == "medium")
         strategy_cap = STRATEGY_LIMITS.get(self.strategy, STRATEGY_LIMITS["Balanced"])
         if self.max_cycles and self.max_cycles > 0:
             return max(1, min(100, min(int(self.max_cycles), strategy_cap)))
@@ -84,118 +80,26 @@ class PipelineResult:
     total_tokens_used: int = 0
 
 
-def _make_finding_id(finding: dict, index: int) -> str:
-    """Stable identifier for a finding: file:line or title-based fallback."""
-    f = str(finding.get("file", "")).strip()
-    line = str(finding.get("line", "")).strip()
-    if f and line:
-        return f"{f}:{line}"
-    title = str(finding.get("title", "")).strip()
-    return title if title else f"finding_{index}"
+def _location(finding: dict) -> str:
+    if finding["file"] and finding["line"]:
+        return f"{finding['file']}:{finding['line']}"
+    return finding["title"]
 
 
-def _build_initial_ledger(findings: list[dict]) -> dict[str, dict]:
-    """Create an empty evidence ledger from the findings list."""
-    return {
-        _make_finding_id(f, i): {
-            "addressed": False,
-            "confidence": 0.0,
-            "evidence_quoted": "",
-            "suggested_fix": str(f.get("suggestion", "")),
-        }
-        for i, f in enumerate(findings)
-    }
-
-
-def _update_ledger(ledger: dict[str, dict], text: str, findings: list[dict]) -> dict[str, dict]:
-    """Update ledger entries based on evidence present in the current cycle output.
-
-    A finding is considered 'addressed' if both its file path and line number
-    (or title) appear in the output.  Confidence grows incrementally each
-    cycle to avoid over-rewarding a single mention.
-    """
-    lower = text.lower()
-    for i, finding in enumerate(findings):
-        fid = _make_finding_id(finding, i)
-        if fid not in ledger:
-            continue
-        entry = ledger[fid]
-        f_file = str(finding.get("file", "")).lower().strip()
-        f_line = str(finding.get("line", "")).strip()
-        f_title = str(finding.get("title", "")).lower().strip()
-        # Check for meaningful mention
-        mentioned = False
-        if f_file and f_file in lower:
-            if (f_line and f_line in lower) or (f_title and len(f_title) > 6 and f_title in lower):
-                mentioned = True
-        elif f_title and len(f_title) > 6 and f_title in lower:
-            mentioned = True
-        if mentioned:
-            entry["addressed"] = True
-            # Confidence grows by 0.25 per cycle it's mentioned, capped at 1.0
-            entry["confidence"] = min(1.0, entry["confidence"] + 0.25)
-    return ledger
-
-
-def _active_findings(findings: list[dict], ledger: dict[str, dict]) -> list[dict]:
-    """Return only the findings not yet resolved to full confidence.
-    Resolved findings are still passed for context but this list drives
-    the 'focus' instruction injected into later-cycle prompts.
-    """
-    result = []
-    for i, f in enumerate(findings):
-        fid = _make_finding_id(f, i)
-        entry = ledger.get(fid, {})
-        if not entry.get("addressed") or entry.get("confidence", 0.0) < _FINDING_RESOLVED_THRESHOLD:
-            result.append(f)
-    return result
-
-
-def _read_file_context(base_path: str | Path, rel_path: str, line_no: int, context_lines: int = 5) -> str:
-    """Read source code surrounding a finding to give the LLM concrete context.
-
-    Returns a formatted snippet with line numbers and an arrow marking the
-    finding line.  Returns empty string on any I/O error.
-    """
-    try:
-        full = Path(base_path) / rel_path
-        if not full.is_file() or full.stat().st_size > 500_000:
-            return ""
-        lines = full.read_text(encoding="utf-8", errors="replace").splitlines()
-        start = max(0, line_no - context_lines - 1)
-        end = min(len(lines), line_no + context_lines)
-        snippet = []
-        for i in range(start, end):
-            marker = "=>" if i == line_no - 1 else "  "
-            snippet.append(f"{marker} {i + 1:4d} | {lines[i][:120]}")
-        return "\n".join(snippet)
-    except Exception:
-        return ""
-
-
-def _enrich_findings_with_code_context(
-    findings: list[dict], base_path: str | Path, max_enriched: int = 40
+def _record_citations(
+    cited: set[int], findings: list[dict], reviewed: list[int], response: str
 ) -> None:
-    """Attach source code context to the highest-severity findings in-place."""
-    severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
-    ranked = sorted(
-        range(len(findings)),
-        key=lambda i: severity_order.get(str(findings[i].get("severity", "")).lower(), 5),
-    )
-    enriched = 0
-    for idx in ranked:
-        if enriched >= max_enriched:
-            break
-        f = findings[idx]
-        if f.get("code_context"):
-            continue
-        rel = str(f.get("file", ""))
-        line = int(f.get("line", 0))
-        if rel and line > 0:
-            ctx = _read_file_context(base_path, rel, line)
-            if ctx:
-                f["code_context"] = ctx
-                enriched += 1
+    """Mark an exact location reference as coverage, without changing confidence."""
+    for index in reviewed:
+        finding = findings[index]
+        file = re.escape(finding["file"])
+        line = finding["line"]
+        if file and line and re.search(
+            rf"(?<![\w./\\-]){file}(?::|\s+line\s+){line}(?!\w)",
+            response,
+            flags=re.IGNORECASE,
+        ):
+            cited.add(index)
 
 
 class CognitivePipeline:
@@ -229,37 +133,54 @@ class CognitivePipeline:
             return ""
         lines = []
         for ev in events:
-            n = ev.get("findings", 0)
-            q = ev.get("scores", {}).get("overall_quality", 0)
-            lines.append(f"Previous scan: {n} findings, quality {q:.1f}")
+            if not isinstance(ev, dict):
+                continue
+            count = ev.get("findings")
+            scores = ev.get("scores")
+            quality = scores.get("overall_quality") if isinstance(scores, dict) else None
+            if type(count) is int and 0 <= count <= 1_000_000_000:
+                if type(quality) in (float, int) and 0 <= quality <= 100:
+                    lines.append(f"Previous scan: {count} findings, quality {quality:.1f}")
+                else:
+                    lines.append(f"Previous scan: {count} findings")
         return "\n".join(lines)
 
-    def run(self, findings: list[dict], context: str = "", base_path: str | Path | None = None) -> PipelineResult:
-        # Enrich findings with source code context when base_path is available
-        if base_path:
-            _enrich_findings_with_code_context(findings, base_path)
-        previous = context
+    def run(
+        self,
+        findings: list[dict],
+        context: str = "",
+        base_path: str | Path | None = None,
+    ) -> PipelineResult:
+        """Review scanner metadata without opening files referenced by the findings."""
+        include_evidence = self.provider.name == "local"
+        evidence = prepare_findings(findings, include_evidence=include_evidence)
+        # base_path remains accepted for existing callers. Hosted reviews start
+        # from scanner metadata instead of caller-supplied local context.
+        previous = (
+            safe_text(context, 3000, multiline=True)
+            if include_evidence and context != str(base_path)
+            else ""
+        )
         previous_score: dict[str, float] = {"overall_quality": 0.0}
         stages: list[StageResult] = []
         cycles = self.config.normalized_cycles(findings)
         total_tokens = 0
         stopped_reason = "completed configured cycles"
         memory_ctx = self._memory_context()
-
-        # Evidence ledger tracks per-finding confidence across cycles
-        ledger = _build_initial_ledger(findings)
-
-        # Best-result tracking so _finalize always returns the peak output
+        cited: set[int] = set()
+        submitted: set[int] = set()
+        all_indexes = list(range(len(evidence)))
         best_text = previous
         best_score = 0.0
 
-        if self.config.strategy == "Recursive" and findings:
-            branch_text, branch_scores = self._recursive_branches(findings, memory_ctx)
-            previous = branch_text
+        if self.config.strategy == "Recursive" and evidence:
+            branch_text, branch_scores = self._recursive_branches(evidence, memory_ctx)
+            previous = best_text = branch_text
             previous_score = branch_scores
-            best_text = branch_text
             best_score = branch_scores.get("overall_quality", 0.0)
-            ledger = _update_ledger(ledger, branch_text, findings)
+            reviewed = all_indexes[:MAX_PROMPT_FINDINGS]
+            submitted.update(reviewed)
+            _record_citations(cited, evidence, reviewed, branch_text)
 
         # Track stage names that should run once per scan
         seen_stages: set[str] = set()
@@ -281,11 +202,23 @@ class CognitivePipeline:
             if self.progress:
                 self.progress(f"{stage} pass {cycle}/{cycles}")
 
-            prompt_findings = findings
-            if cycle > 1:
-                active_findings = _active_findings(findings, ledger)
-                if active_findings:
-                    prompt_findings = active_findings
+            pending = [index for index in all_indexes if index not in cited]
+            # Keep the highest-priority pending groups visible while reserving
+            # room for groups that have not appeared in an earlier pass.
+            priority = pending[:MAX_PROMPT_FINDINGS // 2]
+            priority_set = set(priority)
+            unseen = [i for i in pending if i not in submitted and i not in priority_set]
+            later = [i for i in pending if i in submitted and i not in priority_set]
+            ordered = priority + unseen + later if pending else all_indexes
+            reviewed = ordered[:MAX_PROMPT_FINDINGS]
+            prompt_findings = [evidence[index] for index in ordered]
+            ledger = {
+                str(index): {
+                    "location": _location(evidence[index]),
+                    "addressed": index in cited,
+                }
+                for index in reviewed
+            }
 
             max_tokens, temperature = self._stage_params(stage)
             prompt = stage_prompt(
@@ -297,7 +230,9 @@ class CognitivePipeline:
                 cycle,
                 ledger=ledger,
                 memory_context=memory_ctx,
+                prepared_findings=True,
             )
+            submitted.update(reviewed)
 
             cached_text = (
                 load_cached(
@@ -320,8 +255,8 @@ class CognitivePipeline:
                 if self.config.use_cache:
                     save_cached(
                         prompt,
-                        response.provider,
-                        response.model,
+                        self.provider.name,
+                        self.provider.model,
                         text,
                         strategy=self.config.strategy,
                         cycle=cycle,
@@ -337,7 +272,7 @@ class CognitivePipeline:
                 model_name = self.provider.model
                 tokens_used = 0
 
-            scores = score_text(text, previous, findings=findings, stage=stage)
+            scores = score_text(text, previous, findings=evidence, stage=stage)
             improvement = scores["overall_quality"] - previous_score.get("overall_quality", 0.0)
 
             # Track the best output across all cycles
@@ -359,32 +294,26 @@ class CognitivePipeline:
                 )
             )
 
-            # Update evidence ledger with this cycle's output
-            ledger = _update_ledger(ledger, text, findings)
-
+            _record_citations(cited, evidence, reviewed, text)
             previous = text
             previous_score = scores
             stage_index += 1
 
-            # --- Early stopping ---
-            # Requires: past the first full pass, improvement below threshold,
-            # AND nearly all findings resolved in the ledger.
-            active = _active_findings(findings, ledger)
-            resolved_ratio = 1.0 - (len(active) / max(1, len(findings)))
+            coverage = len(cited) / len(evidence) if evidence else 1.0
             if (
                 cycle >= len(PIPELINE_STAGES)
                 and improvement < self.config.quality_threshold
-                and resolved_ratio >= 0.9
+                and coverage >= 0.9
             ):
                 stopped_reason = (
                     f"early stop: improvement={improvement:.2f} < threshold={self.config.quality_threshold:.2f}, "
-                    f"{resolved_ratio:.0%} findings resolved"
+                    f"{coverage:.0%} finding groups cited"
                 )
                 break
 
         # Use the best-scored output, not just the last one
-        final_text = self._finalize(findings, best_text, stages)
-        final_scores = score_text(final_text, best_text, findings=findings, stage="Final")
+        final_text = self._finalize(findings, best_text, stages, len(submitted), len(cited))
+        final_scores = score_text(best_text, findings=evidence, stage="Final")
 
         self.memory.append_project_event(
             {
@@ -406,7 +335,14 @@ class CognitivePipeline:
             total_tokens_used=total_tokens,
         )
 
-    def _finalize(self, findings: list[dict], text: str, stages: list[StageResult]) -> str:
+    def _finalize(
+        self,
+        findings: list[dict],
+        text: str,
+        stages: list[StageResult],
+        submitted: int,
+        cited: int,
+    ) -> str:
         total = len(findings)
         high = sum(1 for item in findings if item.get("severity") in {"critical", "high"})
         categories = {
@@ -422,15 +358,17 @@ class CognitivePipeline:
         header = [
             "Openmythos Multi-Pass Scan Result",
             "",
-            "Mode: zero-trust evidence review",
-            f"Findings analyzed: {total}",
+            "Mode: defensive evidence review",
+            f"Static findings: {total}",
+            f"Finding groups in model context: {submitted}",
+            f"Finding groups cited by the model: {cited}",
             f"Critical/high findings: {high}",
             f"Bug findings: {categories['bug']}",
             f"Security findings: {categories['security']}",
             f"Privacy findings: {categories['privacy']}",
             f"Phishing findings: {categories['phishing']}",
             f"Sensitive-data findings: {categories['sensitive']}",
-            f"Zero-day-class candidates: {categories['zero-day-risk']}",
+            f"High-risk static signals: {categories['zero-day-risk']}",
             f"Best quality score: {best_quality}",
             "",
             text.strip(),
@@ -441,12 +379,12 @@ class CognitivePipeline:
         self, findings: list[dict], memory_ctx: str = ""
     ) -> tuple[str, dict[str, float]]:
         roles = [
-            "zero-day exploit-chain reviewer",
-            "security researcher",
+            "security remediation reviewer",
+            "application configuration reviewer",
             "privacy reviewer",
             "bug triager",
             "dependency auditor",
-            "exploit verifier",
+            "evidence reviewer",
             "fix planner",
         ]
         # Silently cap but at least warn via progress callback
@@ -469,6 +407,7 @@ class CognitivePipeline:
                 {"overall_quality": 0.0},
                 index + 1,
                 memory_context=memory_ctx,
+                prepared_findings=True,
             )
             cached_text = (
                 load_cached(
@@ -489,8 +428,8 @@ class CognitivePipeline:
                 if self.config.use_cache:
                     save_cached(
                         prompt,
-                        response.provider,
-                        response.model,
+                        self.provider.name,
+                        self.provider.model,
                         text,
                         strategy=self.config.strategy,
                         cycle=index + 1,
@@ -510,12 +449,13 @@ class CognitivePipeline:
                 "Recursive Branch",
                 "Synthesize these multiple expert branch analyses into a single, unified security assessment. "
                 "Preserve the strongest evidence from each branch. Remove duplicates. "
-                "Rank findings by real-world exploitability.",
+                "Rank fixes by evidence strength and potential impact.",
                 findings,
                 combined_text,
                 {"overall_quality": 0.0},
                 branch_count + 1,
                 memory_context=memory_ctx,
+                prepared_findings=True,
             )
             response = self.provider.generate(
                 synthesis_prompt, max_tokens=max_tokens, temperature=0.3
@@ -526,25 +466,3 @@ class CognitivePipeline:
         else:
             best_text, best_scores = branch_outputs[0]
             return best_text, best_scores
-
-    def _unresolved_count(self, findings: list[dict], text: str) -> int:
-        """Count findings not addressed in the output.
-
-        Matches by file path + (line number OR title), handling plurals and
-        case differences.  Much more robust than the old exact-substring check.
-        """
-        lower = text.lower()
-        unresolved = 0
-        for finding in findings:
-            f_file = str(finding.get("file", "")).lower().strip()
-            f_line = str(finding.get("line", "")).strip()
-            f_title = str(finding.get("title", "")).lower().strip()
-            mentioned = False
-            if f_file and f_file in lower:
-                if (f_line and f_line in lower) or (f_title and len(f_title) > 6 and f_title in lower):
-                    mentioned = True
-            elif f_title and len(f_title) > 6 and f_title in lower:
-                mentioned = True
-            if not mentioned:
-                unresolved += 1
-        return unresolved

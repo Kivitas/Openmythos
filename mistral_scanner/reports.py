@@ -1,14 +1,43 @@
 from __future__ import annotations
 
+import hashlib
 import html
 import json
-from pathlib import Path
+import os
+import re
+from collections import Counter
+from pathlib import Path, PureWindowsPath
+from tempfile import NamedTemporaryFile
+from textwrap import TextWrapper, indent
+from urllib.parse import quote_from_bytes
 
-from mistral_scanner.engine import Finding, summarize_findings
+from mistral_scanner.engine import SEVERITY_ORDER, Finding, summarize_findings
 
 
 DISCLAIMER = "This is only a theoretical representation of how Clause Mythos might work."
 COPYRIGHT = "Copyright \u00a9 2026 kivitas"
+FIX_LIST_LIMIT = 30
+EVIDENCE_LIMIT = 80
+MARKDOWN_ENTITIES = str.maketrans({char: f"&#{ord(char)};" for char in r"\`*_{}[]()<>#+!|~&"})
+CONTROL_CHARACTERS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _visible_controls(value: str) -> str:
+    return CONTROL_CHARACTERS.sub(lambda match: f"\\x{ord(match[0]):02x}", value)
+
+
+def _single_line(value: str) -> str:
+    return _visible_controls(value).replace("\r", r"\r").replace("\n", r"\n").replace("\t", r"\t")
+
+
+def _markdown_value(value: str) -> str:
+    return _single_line(value).translate(MARKDOWN_ENTITIES)
+
+
+def _markdown_block(value: str) -> list[str]:
+    longest_run = max((len(run) for run in re.findall(r"`+", value)), default=0)
+    fence = "`" * max(3, longest_run + 1)
+    return [fence, _visible_controls(value), fence, ""]
 
 
 def finding_dicts(findings: list[Finding]) -> list[dict]:
@@ -16,21 +45,42 @@ def finding_dicts(findings: list[Finding]) -> list[dict]:
 
 
 def priority_findings(findings: list[Finding], limit: int = 20) -> list[Finding]:
-    order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
-    return sorted(findings, key=lambda f: (order.get(f.severity, 99), -float(getattr(f, "confidence", 0)), f.file, f.line))[:limit]
+    return sorted(
+        findings,
+        key=lambda finding: (
+            SEVERITY_ORDER.get(finding.severity.lower(), 99),
+            -finding.confidence,
+            finding.file,
+            finding.line,
+            finding.title,
+        ),
+    )[:limit]
+
+
+def _category_counts(findings: list[Finding]) -> dict[str, int]:
+    return dict(sorted(Counter(finding.category for finding in findings).items()))
+
+
+def _summary_rows(findings: list[Finding]) -> list[tuple[str, str]]:
+    counts = summarize_findings(findings)
+    groups = {finding.dedupe_group for finding in findings if finding.dedupe_group}
+    severity_mix = ", ".join(f"{name} {count}" for name, count in counts.items() if name != "total")
+    category_mix = ", ".join(f"{name} {count}" for name, count in _category_counts(findings).items())
+    return [
+        ("Total findings", str(counts["total"])),
+        ("Critical/high findings", str(counts["critical"] + counts["high"])),
+        ("Severity breakdown", severity_mix),
+        ("Category breakdown", category_mix or "None"),
+        ("Zero-day-class candidates", str(sum(finding.category == "zero-day-risk" for finding in findings))),
+        ("Deduplication groups", str(len(groups))),
+    ]
 
 
 def executive_summary(findings: list[Finding]) -> list[str]:
-    counts = summarize_findings(findings)
-    zero_day = sum(1 for finding in findings if finding.category == "zero-day-risk")
-    groups = len({finding.dedupe_group for finding in findings if finding.dedupe_group})
     return [
         "## Executive Summary",
         "",
-        f"- Total findings: {counts['total']}",
-        f"- Critical/high findings: {counts.get('critical', 0) + counts.get('high', 0)}",
-        f"- Zero-day-class candidates: {zero_day}",
-        f"- Deduplication groups: {groups}",
+        *(f"- {label}: {_markdown_value(value)}" for label, value in _summary_rows(findings)),
         "- Scanner confidence is evidence-based static confidence, not proof of exploitability.",
         "",
     ]
@@ -38,38 +88,47 @@ def executive_summary(findings: list[Finding]) -> list[str]:
 
 def developer_fix_list(findings: list[Finding]) -> list[str]:
     lines = ["## Developer Fix List", ""]
-    for finding in priority_findings(findings, 30):
+    if not findings:
+        return lines + ["No findings to review.", ""]
+    for finding in priority_findings(findings, FIX_LIST_LIMIT):
         lines.append(
-            f"- [{finding.severity.upper()}] `{finding.file}:{finding.line}` - "
-            f"{finding.title}; fix: {finding.suggestion}"
+            f"- **{_markdown_value(finding.severity.upper())}** "
+            f"{_markdown_value(finding.file)}:{_markdown_value(str(finding.line))} — "
+            f"{_markdown_value(finding.title)}. {_markdown_value(finding.suggestion)}"
         )
     lines.append("")
+    if len(findings) > FIX_LIST_LIMIT:
+        lines.extend([f"Showing the {FIX_LIST_LIMIT} highest-priority findings.", ""])
     return lines
 
 
 def evidence_appendix(findings: list[Finding]) -> list[str]:
     lines = ["## Evidence Appendix", ""]
-    for index, finding in enumerate(priority_findings(findings, 80), start=1):
+    if len(findings) > EVIDENCE_LIMIT:
+        lines.extend([f"Showing evidence for the {EVIDENCE_LIMIT} highest-priority findings.", ""])
+    for index, finding in enumerate(priority_findings(findings, EVIDENCE_LIMIT), start=1):
         lines.extend([
-            f"### {index}. {finding.title}",
+            f"### {index}. {_markdown_value(finding.title)}",
             "",
-            f"- Severity: {finding.severity}",
-            f"- Category: {finding.category}",
-            f"- File: `{finding.file}`",
-            f"- Line: {finding.line}",
-            f"- Engine: {finding.engine}",
-            f"- Confidence: {getattr(finding, 'confidence', 0):.2f}",
-            f"- Evidence level: {getattr(finding, 'evidence_level', '')}",
-            f"- Deduplication group: {getattr(finding, 'dedupe_group', '')}",
-            f"- Occurrences: {getattr(finding, 'occurrences', 1)}",
-            f"- Evidence: `{finding.evidence}`",
+            f"- Severity: {_markdown_value(finding.severity)}",
+            f"- Category: {_markdown_value(finding.category)}",
+            f"- File: {_markdown_value(finding.file)}",
+            f"- Line: {_markdown_value(str(finding.line))}",
+            f"- Engine: {_markdown_value(finding.engine)}",
+            f"- Confidence: {finding.confidence:.2f}",
+            f"- Evidence level: {_markdown_value(finding.evidence_level)}",
+            f"- Deduplication group: {_markdown_value(finding.dedupe_group)}",
+            f"- Occurrences: {_markdown_value(str(finding.occurrences))}",
+            f"- Detail: {_markdown_value(finding.detail)}",
+            f"- Suggestion: {_markdown_value(finding.suggestion)}",
             "",
         ])
+        if finding.evidence:
+            lines.extend(["Evidence", "", *_markdown_block(finding.evidence)])
     return lines
 
 
 def markdown_report(findings: list[Finding], target: str | Path, analysis: str = "") -> str:
-    counts = summarize_findings(findings)
     lines = [
         "# Openmythos Report",
         "",
@@ -77,61 +136,83 @@ def markdown_report(findings: list[Finding], target: str | Path, analysis: str =
         "",
         DISCLAIMER,
         "",
-        f"Target: `{Path(target).expanduser()}`",
-        "",
-        f"Total findings: {counts['total']}",
+        f"Target: {_markdown_value(str(Path(target).expanduser()))}",
         "",
     ]
     lines.extend(executive_summary(findings))
     if analysis:
-        lines.extend(["## Openmythos Analysis", "", analysis, ""])
+        lines.extend(["## Openmythos Analysis", "", *_markdown_block(analysis)])
     lines.extend(developer_fix_list(findings))
-    lines.extend(["| Severity | Category | File | Line | Finding |", "|---|---|---|---:|---|"])
-    for finding in findings:
-        lines.append(
-            f"| {finding.severity} | {finding.category} | `{finding.file}` | {finding.line} | {finding.title} |"
-        )
-    lines.append("")
-    lines.extend(evidence_appendix(findings))
+    if findings:
+        lines.extend(["## Findings", "", "| Severity | Category | File | Line | Finding |", "|---|---|---|---:|---|"])
+        for finding in findings:
+            cells = [finding.severity, finding.category, finding.file, str(finding.line), finding.title]
+            lines.append("| " + " | ".join(_markdown_value(cell) for cell in cells) + " |")
+        lines.append("")
+        lines.extend(evidence_appendix(findings))
     return "\n".join(lines)
 
 
 def html_report(findings: list[Finding], target: str | Path, analysis: str = "") -> str:
     fix_items = "\n".join(
-        f"<li><b>{html.escape(f.severity.upper())}</b> "
-        f"<code>{html.escape(f.file)}:{f.line}</code> - {html.escape(f.title)}; "
+        f"<li><strong>{html.escape(f.severity.upper())}</strong> "
+        f"<code>{html.escape(_single_line(f.file))}:{html.escape(str(f.line))}</code> — {html.escape(f.title)}. "
         f"{html.escape(f.suggestion)}</li>"
-        for f in priority_findings(findings, 30)
+        for f in priority_findings(findings, FIX_LIST_LIMIT)
     )
     evidence_items = "\n".join(
-        f"<li><b>{html.escape(f.title)}</b> "
-        f"confidence={getattr(f, 'confidence', 0):.2f}, evidence={html.escape(getattr(f, 'evidence_level', ''))}, "
-        f"group={html.escape(getattr(f, 'dedupe_group', ''))}, occurrences={getattr(f, 'occurrences', 1)}<br>"
-        f"<code>{html.escape(f.file)}:{f.line}</code><br><code>{html.escape(f.evidence)}</code></li>"
-        for f in priority_findings(findings, 80)
+        f"<li><strong>{html.escape(f.title)}</strong> "
+        f"<code>{html.escape(_single_line(f.file))}:{html.escape(str(f.line))}</code>"
+        f"<p>{html.escape(f.detail)}</p>"
+        f"<p>Engine: {html.escape(f.engine)} · Confidence: {f.confidence:.2f} · "
+        f"Evidence level: {html.escape(f.evidence_level)} · "
+        f"Group: {html.escape(f.dedupe_group)} · Occurrences: {html.escape(str(f.occurrences))}</p>"
+        f"<pre><code>{html.escape(_visible_controls(f.evidence))}</code></pre></li>"
+        for f in priority_findings(findings, EVIDENCE_LIMIT)
     )
     rows = "\n".join(
         "<tr>"
         f"<td>{html.escape(finding.severity)}</td>"
         f"<td>{html.escape(finding.category)}</td>"
-        f"<td>{html.escape(finding.file)}</td>"
-        f"<td>{finding.line}</td>"
+        f"<td><code>{html.escape(_single_line(finding.file))}</code></td>"
+        f"<td>{html.escape(str(finding.line))}</td>"
         f"<td>{html.escape(finding.title)}</td>"
         f"<td>{html.escape(finding.suggestion)}</td>"
         "</tr>"
         for finding in findings
     )
-    counts = summarize_findings(findings)
-    analysis_block = f"<h2>Openmythos Analysis</h2><pre>{html.escape(analysis)}</pre>" if analysis else ""
+    summary_items = "\n".join(
+        f"<li>{label}: {html.escape(_single_line(value))}</li>"
+        for label, value in _summary_rows(findings)
+    )
+    analysis_block = f"<h2>Openmythos Analysis</h2><pre>{html.escape(_visible_controls(analysis))}</pre>" if analysis else ""
+    fix_list = f"<ul>{fix_items}</ul>" if fix_items else "<p>No findings to review.</p>"
+    fix_note = f"<p>Showing the {FIX_LIST_LIMIT} highest-priority findings.</p>" if len(findings) > FIX_LIST_LIMIT else ""
+    evidence_note = f"<p>Showing evidence for the {EVIDENCE_LIMIT} highest-priority findings.</p>" if len(findings) > EVIDENCE_LIMIT else ""
+    findings_block = f"""<h2 id="findings">Findings</h2>
+<div class="table-scroll" tabindex="0" role="region" aria-labelledby="findings">
+<table>
+<thead><tr><th scope="col">Severity</th><th scope="col">Category</th><th scope="col">File</th><th scope="col">Line</th><th scope="col">Finding</th><th scope="col">Suggestion</th></tr></thead>
+<tbody>
+{rows}
+</tbody>
+</table>
+</div>
+<h2>Evidence Appendix</h2>
+{evidence_note}
+<ol>{evidence_items}</ol>""" if findings else ""
     return f"""<!doctype html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>Openmythos Report</title>
 <style>
 body {{ background: #c0c0c0; color: #000; font-family: Tahoma, Arial, sans-serif; }}
 h1 {{ color: #800000; }}
-.panel {{ border: 2px outset #fff; background: #d4d0c8; padding: 12px; }}
+.panel {{ border: 2px outset #fff; background: #d4d0c8; padding: 12px; overflow-wrap: anywhere; }}
+.table-scroll {{ overflow-x: auto; }}
 table {{ border-collapse: collapse; width: 100%; background: #fff; }}
 th, td {{ border: 1px solid #808080; padding: 6px; text-align: left; }}
 th {{ background: #000080; color: #fff; }}
@@ -139,65 +220,65 @@ pre {{ white-space: pre-wrap; background: #fff; border: 1px solid #808080; paddi
 </style>
 </head>
 <body>
-<div class="panel">
-<h1>{html.escape(COPYRIGHT)}</h1>
+<main class="panel">
+<h1>Openmythos Report</h1>
+<p>{html.escape(COPYRIGHT)}</p>
 <p>{html.escape(DISCLAIMER)}</p>
-<p><b>Target:</b> {html.escape(str(Path(target).expanduser()))}</p>
-<p><b>Total findings:</b> {counts["total"]}</p>
+<p><b>Target:</b> {html.escape(_single_line(str(Path(target).expanduser())))}</p>
 <h2>Executive Summary</h2>
 <ul>
-<li>Critical/high findings: {counts.get("critical", 0) + counts.get("high", 0)}</li>
-<li>Zero-day-class candidates: {sum(1 for finding in findings if finding.category == "zero-day-risk")}</li>
-<li>Deduplication groups: {len({finding.dedupe_group for finding in findings if finding.dedupe_group})}</li>
+{summary_items}
 <li>Static confidence is evidence score, not proof of exploitability.</li>
 </ul>
 {analysis_block}
 <h2>Developer Fix List</h2>
-<ul>{fix_items}</ul>
-<table>
-<thead><tr><th>Severity</th><th>Category</th><th>File</th><th>Line</th><th>Finding</th><th>Suggestion</th></tr></thead>
-<tbody>
-{rows}
-</tbody>
-</table>
-<h2>Evidence Appendix</h2>
-<ul>{evidence_items}</ul>
-</div>
+{fix_list}
+{fix_note}
+{findings_block}
+</main>
 </body>
 </html>
 """
 
 
+def _text_field(label: str, value: str) -> str:
+    content = indent(_visible_controls(value), "      ")
+    return f"   {label}\n{content}"
+
+
 def text_report(findings: list[Finding], target: str | Path, analysis: str = "") -> str:
-    counts = summarize_findings(findings)
     lines = [
         "Openmythos Report",
         "=" * 40,
         COPYRIGHT,
         DISCLAIMER,
         "",
-        f"Target: {Path(target).expanduser()}",
-        f"Total findings: {counts['total']}",
+        f"Target: {_single_line(str(Path(target).expanduser()))}",
         "",
     ]
     if analysis:
         lines.extend([
             "Openmythos Analysis",
             "-" * 20,
-            analysis,
+            _visible_controls(analysis),
             ""
         ])
     lines.extend([
         "Executive Summary",
         "-" * 20,
-        f"Critical/high: {counts.get('critical', 0) + counts.get('high', 0)}",
-        f"Zero-day-class candidates: {sum(1 for finding in findings if finding.category == 'zero-day-risk')}",
-        f"Deduplication groups: {len({finding.dedupe_group for finding in findings if finding.dedupe_group})}",
+        *(f"{label}: {_single_line(value)}" for label, value in _summary_rows(findings)),
         ""
     ])
     lines.extend(["Developer Fix List", "-" * 20])
-    for finding in priority_findings(findings, 30):
-        lines.append(f"- {finding.severity.upper()} {finding.file}:{finding.line} {finding.title} | {finding.suggestion}")
+    for finding in priority_findings(findings, FIX_LIST_LIMIT):
+        lines.append(
+            f"- {_single_line(finding.severity.upper())} {_single_line(finding.file)}:{_single_line(str(finding.line))} "
+            f"{_single_line(finding.title)} | {_single_line(finding.suggestion)}"
+        )
+    if not findings:
+        return "\n".join([*lines, "No findings to review.", ""])
+    if len(findings) > FIX_LIST_LIMIT:
+        lines.append(f"Showing the {FIX_LIST_LIMIT} highest-priority findings.")
     lines.append("")
     lines.extend([
         "Findings List",
@@ -205,154 +286,88 @@ def text_report(findings: list[Finding], target: str | Path, analysis: str = "")
     ])
     for index, finding in enumerate(findings, start=1):
         lines.extend([
-            f"{index}. {finding.title} [{finding.severity.upper()}]",
-            f"   Category  : {finding.category}",
-            f"   File      : {finding.file}",
-            f"   Line      : {finding.line}",
-            f"   Confidence: {getattr(finding, 'confidence', 0):.2f}",
-            f"   Evidence level: {getattr(finding, 'evidence_level', '')}",
-            f"   Group     : {getattr(finding, 'dedupe_group', '')}",
-            f"   Occurs    : {getattr(finding, 'occurrences', 1)}",
-            f"   Detail    : {finding.detail}",
-            f"   Suggestion: {finding.suggestion}",
-            f"   Evidence  : {finding.evidence}",
+            f"{index}. {_single_line(finding.title)} [{_single_line(finding.severity.upper())}]",
+            f"   Category  : {_single_line(finding.category)}",
+            f"   File      : {_single_line(finding.file)}",
+            f"   Line      : {_single_line(str(finding.line))}",
+            f"   Engine    : {_single_line(finding.engine)}",
+            f"   Confidence: {finding.confidence:.2f}",
+            f"   Evidence level: {_single_line(finding.evidence_level)}",
+            f"   Group     : {_single_line(finding.dedupe_group)}",
+            f"   Occurs    : {_single_line(str(finding.occurrences))}",
+            _text_field("Detail", finding.detail),
+            _text_field("Suggestion", finding.suggestion),
+            _text_field("Evidence", finding.evidence),
             ""
         ])
     return "\n".join(lines)
 
 
 class SimplePDFWriter:
-    def __init__(self):
-        self.objects = []
-        self.offsets = []
-        self.buffer = bytearray()
+    def __init__(self) -> None:
+        self.objects: list[bytes] = []
 
     def add_object(self, content: bytes) -> int:
-        obj_id = len(self.objects) + 1
-        self.objects.append((obj_id, content))
-        return obj_id
+        self.objects.append(content)
+        return len(self.objects)
 
     def build(self) -> bytes:
-        self.buffer.extend(b"%PDF-1.4\n")
-        
-        for obj_id, content in self.objects:
-            self.offsets.append(len(self.buffer))
-            self.buffer.extend(f"{obj_id} 0 obj\n".encode("ascii"))
-            self.buffer.extend(content)
-            self.buffer.extend(b"\nendobj\n")
-            
-        xref_offset = len(self.buffer)
-        self.buffer.extend(b"xref\n")
-        self.buffer.extend(f"0 {len(self.objects) + 1}\n".encode("ascii"))
-        self.buffer.extend(b"0000000000 65535 f \n")
-        for offset in self.offsets:
-            self.buffer.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
-            
-        self.buffer.extend(b"trailer\n")
-        self.buffer.extend(f"<< /Size {len(self.objects) + 1} /Root 1 0 R >>\n".encode("ascii"))
-        self.buffer.extend(b"startxref\n")
-        self.buffer.extend(f"{xref_offset}\n".encode("ascii"))
-        self.buffer.extend(b"%%EOF\n")
-        return bytes(self.buffer)
+        buffer = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+        offsets = []
+        for obj_id, content in enumerate(self.objects, start=1):
+            offsets.append(len(buffer))
+            buffer.extend(f"{obj_id} 0 obj\n".encode("ascii"))
+            buffer.extend(content)
+            buffer.extend(b"\nendobj\n")
+
+        xref_offset = len(buffer)
+        buffer.extend(f"xref\n0 {len(self.objects) + 1}\n".encode("ascii"))
+        buffer.extend(b"0000000000 65535 f \n")
+        for offset in offsets:
+            buffer.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+        buffer.extend(
+            f"trailer\n<< /Size {len(self.objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_offset}\n%%EOF\n".encode("ascii")
+        )
+        return bytes(buffer)
 
 
 def pdf_report(findings: list[Finding], target: str | Path, analysis: str = "") -> bytes:
-    text_content = text_report(findings, target, analysis)
-    
-    pages = []
-    current_page_lines = []
-    
-    def wrap_text(text: str, max_chars: int = 80) -> list[str]:
-        words = text.split(" ")
-        lines = []
-        current_line = []
-        for word in words:
-            if "\n" in word:
-                parts = word.split("\n")
-                for i, part in enumerate(parts):
-                    if i > 0:
-                        lines.append(" ".join(current_line))
-                        current_line = []
-                    current_line.append(part)
-            else:
-                if sum(len(w) + 1 for w in current_line) + len(word) > max_chars:
-                    lines.append(" ".join(current_line))
-                    current_line = [word]
-                else:
-                    current_line.append(word)
-        if current_line:
-            lines.append(" ".join(current_line))
-        return lines
-
-    raw_lines = text_content.splitlines()
+    # Courier uses WinAnsi, so represent other characters with their Unicode escapes.
+    content = text_report(findings, target, analysis).encode("cp1252", errors="backslashreplace").decode("cp1252")
+    wrapper = TextWrapper(width=80, tabsize=4)
     wrapped_lines = []
-    for line in raw_lines:
-        if not line:
-            wrapped_lines.append("")
-        else:
-            wrapped_lines.extend(wrap_text(line, 80))
+    for line in content.splitlines():
+        wrapped_lines.extend(wrapper.wrap(line) or [""])
 
     lines_per_page = 55
-    for line in wrapped_lines:
-        current_page_lines.append(line)
-        if len(current_page_lines) >= lines_per_page:
-            pages.append(current_page_lines)
-            current_page_lines = []
-    if current_page_lines:
-        pages.append(current_page_lines)
-        
+    pages = [
+        wrapped_lines[start:start + lines_per_page]
+        for start in range(0, len(wrapped_lines), lines_per_page)
+    ]
+    kids = " ".join(f"{5 + index * 2} 0 R" for index in range(len(pages)))
+
     pdf = SimplePDFWriter()
-    catalog_id = 1
-    pages_tree_id = 2
-    font_id = 3
-    next_id = 4
-    
-    page_content_ids = []
-    page_ids = []
-    
-    for page_lines in pages:
-        stream_parts = [
-            b"BT",
-            b"/F1 10 Tf",
-            b"12 TL",
-            b"50 790 Td"
-        ]
-        for line in page_lines:
-            escaped = (
-                line.replace("\\", "\\\\")
-                    .replace("(", "\\(")
-                    .replace(")", "\\)")
-            )
-            encoded = escaped.encode("latin1", errors="replace")
-            stream_parts.append(b"(" + encoded + b") Tj T*")
+    pdf.add_object(b"<< /Type /Catalog /Pages 2 0 R >>")
+    pdf.add_object(f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode("ascii"))
+    pdf.add_object(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>")
+
+    for lines in pages:
+        stream_parts = [b"BT", b"/F1 10 Tf", b"12 TL", b"50 790 Td"]
+        for line in lines:
+            escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            stream_parts.append(b"(" + escaped.encode("cp1252") + b") Tj T*")
         stream_parts.append(b"ET")
-        
-        stream_bytes = b"\n".join(stream_parts)
-        content_obj = f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii") + stream_bytes + b"\nendstream"
-        
-        content_id = next_id
-        next_id += 1
-        page_content_ids.append((content_id, content_obj))
-        
-        page_id = next_id
-        next_id += 1
-        page_ids.append(page_id)
-        
-    catalog_obj = f"<< /Type /Catalog /Pages {pages_tree_id} 0 R >>".encode("ascii")
-    kids_str = " ".join(f"{pid} 0 R" for pid in page_ids)
-    pages_tree_obj = f"<< /Type /Pages /Kids [{kids_str}] /Count {len(page_ids)} >>".encode("ascii")
-    font_content = b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"
-    
-    pdf.add_object(catalog_obj)
-    pdf.add_object(pages_tree_obj)
-    pdf.add_object(font_content)
-    
-    for i, page_id in enumerate(page_ids):
-        content_id, content_bytes = page_content_ids[i]
-        pdf.add_object(content_bytes)
-        page_obj = f"<< /Type /Page /Parent {pages_tree_id} 0 R /MediaBox [0 0 595 842] /Contents {content_id} 0 R /Resources << /Font << /F1 {font_id} 0 R >> >> >>".encode("ascii")
-        pdf.add_object(page_obj)
-        
+        stream = b"\n".join(stream_parts)
+        content_id = pdf.add_object(
+            f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream"
+        )
+        pdf.add_object(
+            (
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842]"
+                f" /Contents {content_id} 0 R /Resources << /Font << /F1 3 0 R >> >> >>"
+            ).encode("ascii")
+        )
     return pdf.build()
 
 
@@ -366,11 +381,36 @@ def sarif_level(severity: str) -> str:
     }.get(severity.lower(), "warning")
 
 
+def _sarif_rule_id(finding: Finding) -> str:
+    identity = (finding.engine, finding.category, finding.title)
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", ".".join(identity))
+    digest = hashlib.sha256(json.dumps(identity).encode("ascii")).hexdigest()[:16]
+    return f"{slug[:163]}.{digest}"
+
+
+def _sarif_artifact_location(file: str) -> dict[str, str]:
+    windows_path = PureWindowsPath(file)
+    if windows_path.is_absolute() and windows_path.drive:
+        return {"uri": windows_path.as_uri()}
+    path = Path(file)
+    if path.is_absolute():
+        return {"uri": path.as_uri()}
+    uri = quote_from_bytes(os.fsencode(file.replace("\\", "/")), safe="/")
+    return {"uri": uri, "uriBaseId": "SRCROOT"}
+
+
 def sarif_report(findings: list[Finding], target: str | Path, analysis: str = "") -> dict:
+    root = Path(target).expanduser().resolve()
+    if root.is_file():
+        root = root.parent
+    root_uri = root.as_uri()
+    if not root_uri.endswith("/"):
+        root_uri += "/"
+
     rules: dict[str, dict] = {}
     results = []
     for finding in findings:
-        rule_id = f"{finding.engine}.{finding.category}.{finding.title}".replace(" ", "_")[:180]
+        rule_id = _sarif_rule_id(finding)
         rules.setdefault(rule_id, {
             "id": rule_id,
             "name": finding.title,
@@ -379,11 +419,9 @@ def sarif_report(findings: list[Finding], target: str | Path, analysis: str = ""
             "help": {"text": finding.suggestion},
             "properties": {
                 "category": finding.category,
-                "confidence": getattr(finding, "confidence", 0),
-                "evidenceLevel": getattr(finding, "evidenceLevel", ""),
             },
         })
-        results.append({
+        result = {
             "ruleId": rule_id,
             "level": sarif_level(finding.severity),
             "message": {
@@ -391,23 +429,23 @@ def sarif_report(findings: list[Finding], target: str | Path, analysis: str = ""
             },
             "locations": [{
                 "physicalLocation": {
-                    "artifactLocation": {"uri": finding.file.replace("\\", "/")},
+                    "artifactLocation": _sarif_artifact_location(finding.file),
                     "region": {"startLine": max(1, int(finding.line or 1))},
                 }
             }],
-            "partialFingerprints": {
-                "openmythosDeduplicationGroup": getattr(finding, "dedupe_group", ""),
-            },
             "properties": {
                 "severity": finding.severity,
                 "category": finding.category,
                 "engine": finding.engine,
-                "confidence": getattr(finding, "confidence", 0),
-                "evidenceLevel": getattr(finding, "evidenceLevel", ""),
-                "occurrences": getattr(finding, "occurrences", 1),
+                "confidence": finding.confidence,
+                "evidenceLevel": finding.evidence_level,
+                "occurrences": finding.occurrences,
                 "evidence": finding.evidence,
             },
-        })
+        }
+        if finding.dedupe_group:
+            result["partialFingerprints"] = {"openmythosDeduplicationGroup": finding.dedupe_group}
+        results.append(result)
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -415,12 +453,12 @@ def sarif_report(findings: list[Finding], target: str | Path, analysis: str = ""
             "tool": {
                 "driver": {
                     "name": "Openmythos",
-                    "informationUri": "https://github.com/kivitas",
+                    "informationUri": "https://github.com/Kivitas/Openmythos",
                     "rules": list(rules.values()),
                 }
             },
             "originalUriBaseIds": {
-                "SRCROOT": {"uri": Path(target).expanduser().resolve().as_uri() + "/"}
+                "SRCROOT": {"uri": root_uri}
             },
             "invocations": [{
                 "executionSuccessful": True,
@@ -429,6 +467,20 @@ def sarif_report(findings: list[Finding], target: str | Path, analysis: str = ""
             "results": results,
         }],
     }
+
+
+def _write_atomic(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, prefix=".openmythos-report-", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def write_report(
@@ -440,30 +492,33 @@ def write_report(
     ai_cycles: list[dict] | None = None,
 ) -> Path:
     resolved = Path(path)
-    resolved.parent.mkdir(parents=True, exist_ok=True)
     suffix = resolved.suffix.lower()
-    if suffix == ".json":
-        payload = {
-            "copyright": COPYRIGHT,
-            "disclaimer": DISCLAIMER,
-            "target": str(Path(target).expanduser()),
-            "summary": summarize_findings(findings),
-            "executive_summary": executive_summary(findings),
-            "developer_fix_list": [finding.to_dict() for finding in priority_findings(findings, 30)],
-            "analysis": analysis,
-            "static_cycles": static_cycles or [],
-            "ai_cycles": ai_cycles or [],
-            "findings": finding_dicts(findings),
-        }
-        resolved.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    elif suffix == ".sarif":
-        resolved.write_text(json.dumps(sarif_report(findings, target, analysis), indent=2), encoding="utf-8")
-    elif suffix in {".html", ".htm"}:
-        resolved.write_text(html_report(findings, target, analysis), encoding="utf-8")
-    elif suffix == ".txt":
-        resolved.write_text(text_report(findings, target, analysis), encoding="utf-8")
-    elif suffix == ".pdf":
-        resolved.write_bytes(pdf_report(findings, target, analysis))
+    if suffix == ".pdf":
+        content = pdf_report(findings, target, analysis)
     else:
-        resolved.write_text(markdown_report(findings, target, analysis), encoding="utf-8")
+        if suffix == ".json":
+            payload = {
+                "copyright": COPYRIGHT,
+                "disclaimer": DISCLAIMER,
+                "target": str(Path(target).expanduser()),
+                "summary": summarize_findings(findings),
+                "category_summary": _category_counts(findings),
+                "executive_summary": executive_summary(findings),
+                "developer_fix_list": finding_dicts(priority_findings(findings, FIX_LIST_LIMIT)),
+                "analysis": analysis,
+                "static_cycles": static_cycles or [],
+                "ai_cycles": ai_cycles or [],
+                "findings": finding_dicts(findings),
+            }
+            rendered = json.dumps(payload, indent=2)
+        elif suffix == ".sarif":
+            rendered = json.dumps(sarif_report(findings, target, analysis), indent=2)
+        elif suffix in {".html", ".htm"}:
+            rendered = html_report(findings, target, analysis)
+        elif suffix == ".txt":
+            rendered = text_report(findings, target, analysis)
+        else:
+            rendered = markdown_report(findings, target, analysis)
+        content = rendered.encode("utf-8", errors="backslashreplace")
+    _write_atomic(resolved, content)
     return resolved

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import time
+from collections import deque
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -19,23 +20,38 @@ def memory_dir() -> Path:
 class MemoryEngine:
     def __init__(self, root: str | Path | None = None):
         self.root = Path(root).expanduser() if root else memory_dir()
-        self.root.mkdir(parents=True, exist_ok=True)
         self._index: dict[str, str] = {}  # In-memory document store
 
     def append_project_event(self, event: dict) -> Path:
         path = self.root / "project_memory.jsonl"
         payload = dict(event)
         payload["time"] = time.time()
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        try:
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(path, flags, 0o600), "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload) + "\n")
+        except OSError:
+            log.debug("Could not save scan metadata to local memory.")
         return path
 
     def recent_project_events(self, limit: int = 20) -> list[dict]:
         path = self.root / "project_memory.jsonl"
-        if not path.is_file():
+        if limit <= 0 or path.is_symlink():
             return []
-        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        return rows[-limit:]
+        rows: deque[dict] = deque(maxlen=limit)
+        try:
+            with path.open("rb") as handle:
+                for line in handle:
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(event, dict):
+                        rows.append(event)
+        except OSError:
+            return []
+        return list(rows)
 
     def build_index(self, directory: Path) -> None:
         """Scan the directory and build a lightweight string index for RAG."""

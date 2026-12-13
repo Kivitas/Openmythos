@@ -49,6 +49,12 @@ def normalize_path(path: str | Path) -> Path:
     return Path(path).expanduser()
 
 
+def is_local_reference(reference: str | Path) -> bool:
+    if isinstance(reference, Path):
+        return True
+    return reference.startswith(("./", "../", "~", ".\\", "..\\")) or Path(reference).is_absolute()
+
+
 def ensure_directory(path: str | Path) -> Path:
     resolved = normalize_path(path)
     resolved.mkdir(parents=True, exist_ok=True)
@@ -62,7 +68,7 @@ def has_tokenizer_files(path: str | Path) -> bool:
         for name in (
             "tokenizer.json",
             "tokenizer.model",
-            "tokenizer_config.json",
+            "tekken.json",
         )
     )
 
@@ -71,7 +77,9 @@ def has_huggingface_model_files(path: str | Path) -> bool:
     resolved = normalize_path(path)
     if not resolved.is_dir() or not (resolved / "config.json").is_file():
         return False
-    has_weights = any(resolved.glob("*.safetensors")) or any(resolved.glob("*.bin"))
+    has_weights = any(file.is_file() for file in resolved.glob("*.safetensors")) or any(
+        file.is_file() for file in resolved.glob("*.bin")
+    )
     has_index = any(
         (resolved / name).is_file()
         for name in (

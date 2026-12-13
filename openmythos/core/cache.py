@@ -2,13 +2,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import time
+from contextlib import suppress
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
-CACHE_MAX_AGE_DAYS = float(os.environ.get("OPENMYTHOS_CACHE_MAX_AGE_DAYS", "30"))
-CACHE_MAX_MB = float(os.environ.get("OPENMYTHOS_CACHE_MAX_MB", "256"))
+def _limit(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return value if math.isfinite(value) else default
+
+
+CACHE_MAX_AGE_DAYS = _limit("OPENMYTHOS_CACHE_MAX_AGE_DAYS", 30)
+CACHE_MAX_MB = _limit("OPENMYTHOS_CACHE_MAX_MB", 256)
+MAX_ENTRY_BYTES = 2 * 1024 * 1024
 
 
 def cache_dir() -> Path:
@@ -19,9 +31,8 @@ def cache_dir() -> Path:
 
 
 def cache_key(prompt: str, provider: str, model: str, strategy: str = "", cycle: int = 0) -> str:
-    parts = f"{provider}:{model}:{strategy}:cycle{cycle}:{prompt}"
-    digest = hashlib.sha256(parts.encode("utf-8")).hexdigest()
-    return digest
+    parts = json.dumps((provider, model, strategy, cycle, prompt), separators=(",", ":"))
+    return hashlib.sha256(parts.encode("ascii")).hexdigest()
 
 
 def load_cached(
@@ -32,20 +43,26 @@ def load_cached(
     cycle: int = 0,
 ) -> str | None:
     path = cache_dir() / f"{cache_key(prompt, provider, model, strategy, cycle)}.json"
-    if not path.is_file():
-        return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_ENTRY_BYTES + 1)
+        if len(raw) > MAX_ENTRY_BYTES:
+            return None
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+            return None
+        created_at = float(data["created_at"])
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
-    created_at = float(data.get("created_at") or path.stat().st_mtime)
-    if CACHE_MAX_AGE_DAYS > 0 and time.time() - created_at > CACHE_MAX_AGE_DAYS * 86400:
-        try:
-            path.unlink()
-        except OSError:
-            pass
+    if not math.isfinite(created_at) or _expired(created_at):
         return None
-    return data.get("text")
+    return data["text"]
+
+
+def _expired(timestamp: float) -> bool:
+    return CACHE_MAX_AGE_DAYS > 0 and time.time() - timestamp > CACHE_MAX_AGE_DAYS * 86400
 
 
 def save_cached(
@@ -57,28 +74,44 @@ def save_cached(
     cycle: int = 0,
 ) -> None:
     path = cache_dir() / f"{cache_key(prompt, provider, model, strategy, cycle)}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"text": text, "created_at": time.time()}, indent=2), encoding="utf-8")
-    prune_cache()
+    data = json.dumps({"text": text, "created_at": time.time()}).encode("ascii")
+    if len(data) > MAX_ENTRY_BYTES:
+        return
+    temporary = None
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(data)
+        temporary.replace(path)
+    except OSError:
+        return
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+    with suppress(OSError):
+        prune_cache()
 
 
 def prune_cache() -> None:
     root = cache_dir()
-    try:
-        files = [p for p in root.glob("*.json") if p.is_file()]
-    except OSError:
-        return
-    max_bytes = int(CACHE_MAX_MB * 1024 * 1024)
-    if max_bytes <= 0:
-        return
-    total = sum(p.stat().st_size for p in files if p.exists())
-    if total <= max_bytes:
-        return
-    for path in sorted(files, key=lambda p: p.stat().st_mtime):
+    max_bytes = CACHE_MAX_MB * 1024 * 1024
+    entries = []
+    for path in root.glob("*.json"):
         try:
-            total -= path.stat().st_size
-            path.unlink()
+            if not path.is_symlink() and path.is_file():
+                info = path.stat()
+                entries.append((info.st_mtime, path, info.st_size))
         except OSError:
             continue
-        if total <= max_bytes:
-            break
+    total = sum(size for _, _, size in entries)
+    for modified, path, size in sorted(entries):
+        if not _expired(modified) and (max_bytes <= 0 or total <= max_bytes):
+            continue
+        try:
+            if path.stat().st_mtime == modified:
+                path.unlink()
+                total -= size
+        except OSError:
+            continue

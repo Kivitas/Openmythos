@@ -30,8 +30,8 @@ Click the green **Code** button on GitHub, choose **Download ZIP**, and extract 
 Or use Git:
 
 ```bat
-git clone <paste-the-github-url-here>
-cd <project-folder>
+git clone https://github.com/Kivitas/Openmythos.git
+cd Openmythos
 ```
 
 ### 2. Open Command Prompt in the folder
@@ -90,8 +90,8 @@ Click the green **Code** button on GitHub, choose **Download ZIP**, and extract 
 Or use Git:
 
 ```bash
-git clone <paste-the-github-url-here>
-cd <project-folder>
+git clone https://github.com/Kivitas/Openmythos.git
+cd Openmythos
 ```
 
 ### 2. Open Terminal in the project folder
@@ -142,8 +142,8 @@ macOS may still warn about unsigned apps. If that happens, right-click the app a
 Use Git:
 
 ```bash
-git clone <paste-the-github-url-here>
-cd <project-folder>
+git clone https://github.com/Kivitas/Openmythos.git
+cd Openmythos
 ```
 
 Or download and extract the ZIP from GitHub.
@@ -212,7 +212,7 @@ Openmythos can run static scans without an API key or local model.
 
 For AI-assisted multi-pass analysis, use one of these:
 
-- Add an OpenAI, Anthropic, Gemini, or Mistral API key in Settings
+- Add an OpenAI, Anthropic, Gemini, Mistral, or OpenRouter API key in Settings
 - Put a local model in the configured local model folder
 - Select a `.tar`, `.tar.gz`, or `.tgz` model archive in Settings
 
@@ -220,7 +220,7 @@ If no API key or local model exists, the app should still perform static scannin
 
 ## Speed And Low-End PC Options
 
-Openmythos now caches SHA-256 file fingerprints, rescans changed files only, and parallelizes static scanning.
+Openmythos caches static findings for unchanged files and processes supported files in parallel.
 
 For a smaller static/API build:
 

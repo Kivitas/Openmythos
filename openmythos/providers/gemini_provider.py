@@ -1,69 +1,70 @@
 from __future__ import annotations
 
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 
-from openmythos.providers.base import BaseProvider, ProviderResponse
-from openmythos.providers.http import post_json
+from openmythos.providers.base import (
+    BaseProvider,
+    ProviderResponse,
+    object_fields,
+    object_items,
+)
+from openmythos.providers.http import ProviderHTTPError, post_json
+from openmythos.settings import MODEL_OPTIONS
 
 
 class GeminiProvider(BaseProvider):
     name = "gemini"
-    fallbacks = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-1.5-flash")
+    fallbacks = MODEL_OPTIONS[name]
 
-    def generate(self, prompt: str, max_tokens: int = 800, temperature: float = 0.2) -> ProviderResponse:
+    def generate(
+        self, prompt: str, max_tokens: int = 800, temperature: float = 0.2
+    ) -> ProviderResponse:
         if not self.api_key:
             raise ValueError("Gemini API key is required")
-        errors = []
+
         for model in self._models_to_try():
             try:
                 return self._generate_with_model(model, prompt, max_tokens, temperature)
-            except RuntimeError as exc:
-                message = str(exc)
-                errors.append(f"{model}: {message}")
-                lowered = message.lower()
-                if not any(term in lowered for term in ("not found", "not supported", "404")):
+            except ProviderHTTPError as exc:
+                if exc.status != 404:
                     raise
-        raise RuntimeError("Gemini request failed for all model fallbacks: " + " | ".join(errors))
+        raise RuntimeError("The requested Gemini model and its fallbacks are unavailable.")
 
-    def _models_to_try(self) -> list[str]:
-        selected = self._normalize_model(self.model)
-        values = [selected] if selected else []
-        for model in self.fallbacks:
-            if model not in values:
-                values.append(model)
-        return values
+    def _models_to_try(self) -> tuple[str, ...]:
+        selected = self.model.removeprefix("models/").strip()
+        models = (selected, *self.fallbacks) if selected else self.fallbacks
+        return tuple(dict.fromkeys(models))
 
-    def _normalize_model(self, model: str) -> str:
-        value = str(model or "").strip()
-        if value.startswith("models/"):
-            value = value.split("/", 1)[1]
-        return value
-
-    def _generate_with_model(self, model: str, prompt: str, max_tokens: int, temperature: float) -> ProviderResponse:
+    def _generate_with_model(
+        self, model: str, prompt: str, max_tokens: int, temperature: float
+    ) -> ProviderResponse:
         encoded_model = quote(model, safe="")
-        query = urlencode({"key": self.api_key})
+        generation_config = {"maxOutputTokens": max_tokens}
+        if model.startswith("gemini-4"):
+            generation_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+        else:
+            generation_config["temperature"] = temperature
         data = post_json(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{encoded_model}:generateContent?{query}",
+            f"https://generativelanguage.googleapis.com/v1beta/models/{encoded_model}:generateContent",
             {
                 "x-goog-api-key": self.api_key,
                 "Content-Type": "application/json",
             },
             {
                 "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "maxOutputTokens": max_tokens,
-                    "temperature": temperature,
-                },
+                "generationConfig": generation_config,
             },
         )
         parts = []
-        for candidate in data.get("candidates", []):
-            for part in candidate.get("content", {}).get("parts", []):
-                parts.append(part.get("text", ""))
-        text = "\n".join(parts).strip()
-        if not text:
-            reason = data.get("promptFeedback") or data.get("candidates") or data
-            raise RuntimeError(f"Gemini returned no text: {reason}")
-        usage = data.get("usageMetadata", {})
-        tokens = usage.get("promptTokenCount", 0) + usage.get("candidatesTokenCount", 0)
-        return ProviderResponse(text=text, provider=self.name, model=model, tokens_used=tokens)
+        for candidate in object_items(data.get("candidates")):
+            content = object_fields(candidate.get("content"))
+            for part in object_items(content.get("parts")):
+                value = part.get("text")
+                if isinstance(value, str) and not part.get("thought"):
+                    parts.append(value)
+        return self._response(
+            "\n".join(parts),
+            data.get("usageMetadata"),
+            ("promptTokenCount", "candidatesTokenCount"),
+            model=model,
+        )

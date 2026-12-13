@@ -67,6 +67,7 @@ dmypy.json
 
 # Environment / secrets
 .env
+.credentials.key
 
 # Model weights stay local.
 models/*

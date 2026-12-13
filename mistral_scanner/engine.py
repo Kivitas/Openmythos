@@ -8,17 +8,34 @@ import json
 import math
 import os
 import re
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
-import tomllib
 import urllib.parse
 import zipfile
 from collections import Counter
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict, dataclass, fields
+from functools import partial
+from itertools import chain, islice
 from pathlib import Path
 from typing import Iterable
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
+from mistral_scanner.credentials import (
+    CREDENTIAL_PATTERNS,
+    allows_unquoted_assignments,
+    iter_literal_credentials,
+    redact_credentials,
+)
 
 
 @dataclass
@@ -67,6 +84,10 @@ class ScanResult:
     cycles: list[StaticCycleResult]
     scanned_files: int = 0
     cache_hits: int = 0
+
+
+class ScanCancelled(Exception):
+    """The caller stopped a scan before the results were ready."""
 
 
 FINDING_FIELDS = {field.name for field in fields(Finding)}
@@ -130,7 +151,7 @@ TEXT_EXTENSIONS = {
     # Core Languages
     ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".cs", ".go", ".rs", ".php", ".rb",
     ".sh", ".ps1", ".bat", ".cmd", ".reg", ".json", ".toml", ".yaml", ".yml", ".ini", ".cfg",
-    ".conf", ".env", ".txt", ".md", ".xml", ".html", ".css", ".sql", ".properties",
+    ".conf", ".env", ".pem", ".key", ".txt", ".md", ".xml", ".html", ".css", ".sql", ".properties",
     ".cpp", ".c", ".h", ".hpp", ".swift", ".kt", ".gradle", ".vue", ".svelte", ".m",
     ".mm", ".dart", ".tf", ".hcl",
 
@@ -180,11 +201,21 @@ BINARY_EXTENSIONS = {
 }
 
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+PatternRule = tuple[str, str, str, re.Pattern, str]
 STATIC_REFINEMENT_MAX_PASSES = 4
-SCAN_CACHE_VERSION = 4
-SCAN_CACHE_TTL_SECONDS = int(os.environ.get("OPENMYTHOS_SCAN_CACHE_TTL_SECONDS", str(14 * 24 * 60 * 60)))
-SCAN_CACHE_MAX_FILES = int(os.environ.get("OPENMYTHOS_SCAN_CACHE_MAX_FILES", "250000"))
-SCAN_CACHE_MAX_MB = int(os.environ.get("OPENMYTHOS_SCAN_CACHE_MAX_MB", "256"))
+SCAN_CACHE_VERSION = 5
+
+
+def _integer_setting(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+SCAN_CACHE_TTL_SECONDS = _integer_setting("OPENMYTHOS_SCAN_CACHE_TTL_SECONDS", 14 * 86400)
+SCAN_CACHE_MAX_FILES = max(0, _integer_setting("OPENMYTHOS_SCAN_CACHE_MAX_FILES", 250000))
+SCAN_CACHE_MAX_MB = max(1, _integer_setting("OPENMYTHOS_SCAN_CACHE_MAX_MB", 256))
 
 
 def user_data_dir() -> Path:
@@ -199,7 +230,7 @@ def user_data_dir() -> Path:
 
 
 def scan_cache_path(base: Path) -> Path:
-    digest = hashlib.sha256(str(base).lower().encode("utf-8", errors="replace")).hexdigest()[:24]
+    digest = hashlib.sha256(os.fsencode(os.path.normcase(base))).hexdigest()[:24]
     return user_data_dir() / "scan_cache" / f"{digest}.json"
 
 
@@ -234,6 +265,9 @@ def file_fingerprint(path: Path, *, full: bool = True) -> dict:
     fp: dict = {
         "size": int(stat.st_size),
         "mtime_ns": int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000))),
+        "ctime_ns": stat.st_ctime_ns,
+        "inode": stat.st_ino,
+        "device": stat.st_dev,
         "sha256": "",
     }
     if full:
@@ -242,56 +276,31 @@ def file_fingerprint(path: Path, *, full: bool = True) -> dict:
 
 
 def _fingerprint_matches_cache(path: Path, cached_fp: dict) -> tuple[bool, dict]:
-    """Two-phase fingerprint check.
-
-    Phase 1: compare size + mtime_ns (free – already in stat).  If they match
-    the cache we skip the SHA-256 read entirely and return the cached dict
-    unchanged.
-
-    Phase 2: only when cheap fields differ do we compute the full SHA-256 and
-    compare that too (handles mtime clock skew / FAT timestamps).
-
-    Returns (is_cache_hit, actual_fingerprint_dict).
-    """
-    try:
-        stat = path.stat()
-    except OSError:
-        return False, {"size": -1, "mtime_ns": -1, "sha256": ""}
-
-    size = int(stat.st_size)
-    mtime_ns = int(getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000)))
-
-    # Phase 1 – free check
-    if cached_fp.get("size") == size and cached_fp.get("mtime_ns") == mtime_ns:
-        return True, cached_fp
-
-    # Phase 2 – size or mtime changed; compute SHA to confirm
-    sha = file_sha256(path)
-    actual = {"size": size, "mtime_ns": mtime_ns, "sha256": sha}
-    if sha and cached_fp.get("sha256") == sha:
-        return True, actual
-
-    return False, actual
+    actual = file_fingerprint(path, full=False)
+    if actual["size"] < 0:
+        return False, actual
+    unchanged = all(cached_fp.get(key) == value for key, value in actual.items() if key != "sha256")
+    return unchanged, actual
 
 
 def load_scan_cache(base: Path) -> dict:
+    empty = {"version": SCAN_CACHE_VERSION, "created_at": time.time(), "files": {}}
     path = scan_cache_path(base)
-    if not path.is_file():
-        return {"version": SCAN_CACHE_VERSION, "created_at": time.time(), "files": {}}
     try:
+        if path.is_symlink() or not path.is_file():
+            return empty
         if path.stat().st_size > SCAN_CACHE_MAX_MB * 1024 * 1024:
-            return {"version": SCAN_CACHE_VERSION, "created_at": time.time(), "files": {}}
+            return empty
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {"version": SCAN_CACHE_VERSION, "created_at": time.time(), "files": {}}
-    if data.get("version") != SCAN_CACHE_VERSION:
-        return {"version": SCAN_CACHE_VERSION, "created_at": time.time(), "files": {}}
-    created_at = float(data.get("created_at") or 0)
+        if not isinstance(data, dict) or data.get("version") != SCAN_CACHE_VERSION:
+            return empty
+        created_at = float(data.get("created_at") or 0)
+    except (OSError, ValueError, TypeError):
+        return empty
+    if not math.isfinite(created_at) or not isinstance(data.get("files"), dict):
+        return empty
     if SCAN_CACHE_TTL_SECONDS > 0 and time.time() - created_at > SCAN_CACHE_TTL_SECONDS:
-        return {"version": SCAN_CACHE_VERSION, "created_at": time.time(), "files": {}}
-    files = data.get("files")
-    if not isinstance(files, dict):
-        data["files"] = {}
+        return empty
     return data
 
 
@@ -300,14 +309,22 @@ def save_scan_cache(base: Path, cache: dict) -> None:
     if not isinstance(files, dict):
         return
     if len(files) > SCAN_CACHE_MAX_FILES:
-        newest = sorted(files.items(), key=lambda item: item[1].get("seen_at", 0), reverse=True)
-        cache["files"] = dict(newest[:SCAN_CACHE_MAX_FILES])
+        cache = {**cache, "files": dict(list(files.items())[:SCAN_CACHE_MAX_FILES])}
     path = scan_cache_path(base)
+    temp_path = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+            temp_path = Path(handle.name)
+            json.dump(cache, handle, separators=(",", ":"))
+        if temp_path.stat().st_size <= SCAN_CACHE_MAX_MB * 1024 * 1024:
+            temp_path.replace(path)
     except OSError:
-        return
+        pass
+    finally:
+        if temp_path is not None:
+            with suppress(OSError):
+                temp_path.unlink(missing_ok=True)
 
 
 def apply_finding_quality(findings: list[Finding]) -> None:
@@ -348,209 +365,7 @@ class StaticRule:
 
 
 PATTERNS = [
-    (
-        "critical",
-        "sensitive",
-        "Private key material",
-        re.compile(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |PRIVATE )?PRIVATE KEY-----"),
-        "Remove the private key from the repository and rotate the exposed key.",
-    ),
-    (
-        "critical",
-        "sensitive",
-        "AWS access key",
-        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-        "Remove the key, rotate it in AWS, and load credentials from a secret manager.",
-    ),
-    (
-        "critical",
-        "sensitive",
-        "AWS secret access key",
-        re.compile(r"(?i)aws[_\-\s]*secret[_\-\s]*(?:access[_\-\s]*)?key\s*[:=]\s*['\"][A-Za-z0-9/+=]{40}['\"]"),
-        "Remove and rotate the AWS secret key immediately. Use IAM roles or a secrets manager.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Hardcoded credential",
-        re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd|pwd)\b\s*[:=]\s*['\"][^'\"\n]{8,}['\"]"),
-        "Move the value into environment variables or a secret manager and rotate it if real.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Unquoted environment secret",
-        re.compile(r"(?im)^\s*(?:export\s+)?[A-Z0-9_]*(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|AUTH|CREDENTIAL|CLIENT[_-]?SECRET|PRIVATE[_-]?KEY)[A-Z0-9_]*\s*=\s*(?!['\"]?(?:changeme|change_me|example|sample|test|testing|dummy|placeholder|replace-me|replace_me|your[_-]?value|none|null|false|true)['\"]?\s*$)[^\s#'\";]{8,}"),
-        "Move unquoted environment secrets into a local-only secrets manager or runtime environment and rotate them if real.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Authorization bearer secret",
-        re.compile(r"(?i)\bAuthorization\s*[:=]\s*['\"]?Bearer\s+[A-Za-z0-9._~+/\-=]{20,}"),
-        "Do not commit bearer tokens. Revoke the token if real and inject it at runtime.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Basic auth credential",
-        re.compile(r"(?i)\bAuthorization\s*[:=]\s*['\"]?Basic\s+[A-Za-z0-9+/=]{16,}"),
-        "Do not commit Basic auth credentials. Rotate the credential and load it from a secret store.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "JWT-like token",
-        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-        "Treat committed JWT-like tokens as sensitive session material and rotate or invalidate them.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "NPM auth token",
-        re.compile(r"(?im)^\s*(?://[^:\s]+/)?[:_]?_authToken\s*=\s*[A-Za-z0-9._~+/\-=]{16,}\s*$"),
-        "Revoke the npm token and keep registry credentials in local user config or CI secrets.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "OAuth client secret",
-        re.compile(r"(?i)\b(client[_-]?secret|oauth[_-]?secret)\b\s*[:=]\s*['\"][^'\"\n]{12,}['\"]"),
-        "Move OAuth client secrets into a secret manager and rotate the value if it was committed.",
-    ),
-    (
-        "medium",
-        "sensitive",
-        "Sensitive URL query parameter",
-        re.compile(r"(?i)https?://[^\s'\"<>]+[?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|session[_-]?token|password|secret|signature)=[^&\s'\"<>]{8,}"),
-        "Remove secrets from URLs; use headers or secure runtime configuration and rotate exposed values.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Netrc password entry",
-        re.compile(r"(?is)\bmachine\s+\S+\s+login\s+\S+\s+password\s+\S{8,}"),
-        "Remove committed netrc credentials and store them in local-only credential storage.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "GitHub token",
-        re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b"),
-        "Revoke the token and replace it with a scoped secret from a secret manager.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "OpenAI API key",
-        re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
-        "Revoke the key if real and keep API keys outside source control.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Anthropic API key",
-        re.compile(r"\bsk-ant-[A-Za-z0-9_-]{30,}\b"),
-        "Revoke the Anthropic key and store it in a secrets manager.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Google/Gemini API key",
-        re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"),
-        "Restrict or revoke the Google API key and load it from environment variables.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Slack token",
-        re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"),
-        "Revoke the Slack token and load it securely from environment variables.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Slack webhook URL",
-        re.compile(r"https://hooks\.slack\.com/services/[A-Za-z0-9/]{44,}"),
-        "Revoke the Slack webhook URL and treat it as a secret.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Stripe API key",
-        re.compile(r"\b[rs]k_(?:live|test)_[0-9a-zA-Z]{24,}\b"),
-        "Revoke the Stripe key in the dashboard and store it in a secrets manager.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Twilio API key or SID",
-        re.compile(r"\b(?:AC|SK)[a-f0-9]{32}\b"),
-        "Revoke the Twilio credential and load it from environment variables.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "SendGrid API key",
-        re.compile(r"\bSG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}\b"),
-        "Revoke the SendGrid key and replace it with an environment variable.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Mailgun API key",
-        re.compile(r"\bkey-[0-9a-zA-Z]{32}\b"),
-        "Revoke the Mailgun key and load it securely.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "HuggingFace token",
-        re.compile(r"\bhf_[A-Za-z0-9]{34,}\b"),
-        "Revoke the HuggingFace token and store it outside source control.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Azure storage connection string",
-        re.compile(r"(?i)AccountKey=[A-Za-z0-9+/=]{60,}"),
-        "Rotate the Azure key and load the connection string from a secret manager.",
-    ),
-    (
-        "critical",
-        "sensitive",
-        "GCP service account private key",
-        re.compile(r'"private_key"\s*:\s*"-----BEGIN RSA PRIVATE KEY-----'),
-        "Remove the GCP service account JSON and use workload identity federation instead.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "JWT signing secret",
-        re.compile(r"(?i)\b(jwt[_-]?(?:secret|key)|signing[_-]?key)\b\s*[:=]\s*['\"][^'\"\n]{12,}['\"]"),
-        "Move JWT signing keys into a secret manager, rotate the value, and verify token invalidation behavior.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Database connection string with credentials",
-        re.compile(r"(?i)(mysql|postgres|postgresql|mongodb|redis|mssql|oracle|sqlite)\+?://[^:\s]+:[^@\s]{3,}@"),
-        "Remove embedded credentials from connection strings and use a secrets manager.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Hardcoded password assignment",
-        re.compile(r"(?i)\b(password|passwd|pwd)\s*[:=]\s*['\"][^'\"\n]{6,}['\"]"),
-        "Move passwords into environment variables or a vault. Never hardcode credentials.",
-    ),
-    (
-        "high",
-        "sensitive",
-        "Private key material in variable",
-        re.compile(r"(?i)(private[_-]?key|rsa[_-]?key|ssh[_-]?key)\s*[:=]\s*['\"][^'\"\n]{40,}['\"]"),
-        "Remove private keys from code and load them from a secure key store.",
-    ),
+    *CREDENTIAL_PATTERNS,
     (
         "high",
         "privacy",
@@ -989,9 +804,21 @@ ADVANCED_STATIC_RULES = [
         "medium",
         "privacy",
         "Cookie missing secure flags",
-        re.compile(r"\b(?:res\.cookie|setCookie|cookies\.set|response\.setHeader\s*\(\s*['\"]Set-Cookie['\"])[^;\n]*(?:secure\s*:\s*false|httpOnly\s*:\s*false|SameSite=None)", re.I),
+        re.compile(
+            r"\b(?:res\.cookie|setCookie|cookies\.set|set_cookie)\([^;\n]*"
+            r"\b(?:secure|http_?only)['\"]?[ \t]*[:=][ \t]*false\b",
+            re.I,
+        ),
         "Set Secure, HttpOnly, and SameSite flags appropriately for sensitive cookies.",
         (".js", ".jsx", ".ts", ".tsx", ".py", ".java"),
+    ),
+    StaticRule(
+        "medium",
+        "privacy",
+        "Session cookie protection disabled",
+        re.compile(r"(?m)^[ \t]*(?:SESSION_COOKIE_(?:SECURE|HTTPONLY)|CSRF_COOKIE_SECURE)[ \t]*=[ \t]*False\b"),
+        "Enable Secure and HttpOnly for session cookies and require HTTPS in deployment.",
+        (".py",),
     ),
     StaticRule(
         "medium",
@@ -1004,7 +831,12 @@ ADVANCED_STATIC_RULES = [
 ]
 
 
-def iter_files(root: str | Path, max_size: int = 2_000_000) -> Iterable[Path]:
+def iter_files(
+    root: str | Path,
+    max_size: int = 2_000_000,
+    *,
+    extra_skip_dirs: frozenset[str] = frozenset(),
+) -> Iterable[Path]:
     """Walk *root* skipping SKIP_DIRS at the scandir level (no descent into them).
 
     Files are yielded without size-checking here; callers use should_scan_file().
@@ -1016,32 +848,38 @@ def iter_files(root: str | Path, max_size: int = 2_000_000) -> Iterable[Path]:
         yield base
         return
 
-    skip_lower = {d.lower() for d in SKIP_DIRS}
+    skip_lower = {d.lower() for d in SKIP_DIRS} | extra_skip_dirs
 
     stack = [base]
     while stack:
         current = stack.pop()
         try:
-            entries = list(os.scandir(current))
+            with os.scandir(current) as directory:
+                entries = list(directory)
         except OSError:
             continue
         for entry in entries:
-            name_lower = entry.name.lower()
-            if name_lower in skip_lower:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name.lower() in skip_lower:
+                        continue
+                    if sys.platform == "win32":
+                        attributes = entry.stat(follow_symlinks=False).st_file_attributes
+                        if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue
+                    stack.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    yield Path(entry.path)
+            except OSError:
                 continue
-            if entry.is_dir(follow_symlinks=False):
-                stack.append(Path(entry.path))
-            elif entry.is_file(follow_symlinks=False):
-                yield Path(entry.path)
 
 
 def should_scan_file(path: Path, max_size: int) -> bool:
     name = path.name.lower()
     if name.endswith((".min.js", ".bundle.js", ".chunk.js", ".map")):
         return False
-    if path.name.startswith(".") and path.suffix == "":
-        return True
-    if path.suffix.lower() not in TEXT_EXTENSIONS:
+    is_dotfile = (path.name.startswith(".") and not path.suffix) or name.startswith(".env.")
+    if not is_dotfile and path.suffix.lower() not in TEXT_EXTENSIONS:
         return False
     try:
         return path.stat().st_size <= max_size
@@ -1049,14 +887,15 @@ def should_scan_file(path: Path, max_size: int) -> bool:
         return False
 
 
-def read_text(path: Path) -> str | None:
+def read_text(path: Path, *, max_size: int = 2_000_000) -> str | None:
     try:
-        data = path.read_bytes()
+        with path.open("rb") as handle:
+            data = handle.read(max_size + 1)
     except OSError:
         return None
-    if b"\x00" in data[:4096]:
+    if len(data) > max_size or b"\x00" in data[:4096]:
         return None
-    for encoding in ("utf-8", "utf-8-sig", "cp1252"):
+    for encoding in ("utf-8-sig", "cp1252"):
         try:
             return data.decode(encoding)
         except UnicodeDecodeError:
@@ -1827,9 +1666,11 @@ def add_pattern_findings(
     findings: list[Finding],
     _line_starts: list[int] | None = None,
     _split: list[str] | None = None,
+    *,
+    custom_patterns: tuple[PatternRule, ...] = (),
 ) -> None:
     normalized_rel = rel.replace("\\", "/")
-    for severity, category, title, pattern, suggestion in PATTERNS:
+    for severity, category, title, pattern, suggestion in chain(PATTERNS, custom_patterns):
         for match in pattern.finditer(text):
             line = line_for_index(text, match.start(), _line_starts)
             evidence = line_text_fast(_split, line) if _split else line_text(text, line)
@@ -1844,24 +1685,28 @@ def add_pattern_findings(
             if title == "Payment card-like number" and not is_likely_payment_card(match.group(0), evidence):
                 continue
 
+            finding_title, finding_severity, finding_suggestion = title, severity, suggestion
             if title == "Long base64-like blob":
                 blob = match.group(0)
                 entropy_score = calculate_shannon_entropy(blob)
                 if entropy_score < 4.5:
                     continue
-                title = "High Entropy Base64 Secret"
-                severity = "high"
-                suggestion = f"Entropy score: {entropy_score:.2f}. This is highly likely to be a hardcoded credential, JWT, or private key. Remove it immediately."
+                finding_title = "High Entropy Base64 Secret"
+                finding_severity = "high"
+                finding_suggestion = (
+                    f"Entropy score: {entropy_score:.2f}. Verify whether this is a credential. "
+                    "Remove and rotate it if confirmed."
+                )
 
             findings.append(
                 Finding(
-                    severity=severity,
+                    severity=finding_severity,
                     category=category,
                     file=rel,
                     line=line,
-                    title=title,
-                    detail=f"{title} matched scanner rule {pattern.pattern[:80]}",
-                    suggestion=suggestion,
+                    title=finding_title,
+                    detail=f"{finding_title} matched scanner rule {pattern.pattern[:80]}",
+                    suggestion=finding_suggestion,
                     evidence=evidence,
                     engine="pattern",
                 )
@@ -2559,7 +2404,7 @@ def enrich_with_git_forensics(findings: list[Finding], base_path: Path) -> None:
             continue
         try:
             res = subprocess.run(
-                ["git", "blame", "--incremental", str(full_file)],
+                ["git", "blame", "--no-textconv", "--incremental", "--", str(full_file)],
                 cwd=str(base_path),
                 capture_output=True,
                 text=True,
@@ -2610,41 +2455,97 @@ def enrich_with_git_forensics(findings: list[Finding], base_path: Path) -> None:
                     f.git_forensics = line_info[line]
 
 
-_LOADED_CONFIGS: set[str] = set()
-
-
-def _load_config(base_path: Path) -> None:
+def _load_config(
+    base_path: Path, allow_custom_rules: bool
+) -> tuple[frozenset[str], tuple[PatternRule, ...], str]:
     config_file = base_path / ".openmythos.toml"
-    if not config_file.is_file():
-        return
-    config_key = str(config_file.resolve())
-    if config_key in _LOADED_CONFIGS:
-        return
-    _LOADED_CONFIGS.add(config_key)
+    empty = (frozenset(), (), "")
+    if config_file.is_symlink() or not config_file.is_file():
+        return empty
     try:
-        data = tomllib.loads(config_file.read_text(encoding="utf-8", errors="replace"))
-        if "skip_dirs" in data and isinstance(data["skip_dirs"], list):
-            for d in data["skip_dirs"]:
-                SKIP_DIRS.add(str(d).lower())
-        if "custom_rules" in data and isinstance(data["custom_rules"], list):
-            for rule in data["custom_rules"]:
-                severity = rule.get("severity", "medium")
-                category = rule.get("category", "custom")
-                title = rule.get("title", "Custom rule violation")
-                regex_str = rule.get("regex")
-                suggestion = rule.get("suggestion", "Review code matching custom regex.")
-                if regex_str:
-                    try:
-                        pat = re.compile(regex_str)
-                        PATTERNS.append((severity, category, title, pat, suggestion))
-                    except re.error:
-                        pass
-    except Exception:
-        pass
+        raw = read_text(config_file, max_size=65536)
+        if raw is None:
+            return empty
+        data = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError:
+        return empty
+
+    skip_dirs = data.get("skip_dirs", [])
+    skipped = frozenset()
+    if isinstance(skip_dirs, list):
+        skipped = frozenset(name.lower() for name in skip_dirs if isinstance(name, str))
+    rules = data.get("custom_rules", [])
+    if not allow_custom_rules or not isinstance(rules, list):
+        return skipped, (), ""
+
+    patterns = []
+    for rule in rules:
+        if not isinstance(rule, dict) or not isinstance(rule.get("regex"), str) or not rule["regex"]:
+            continue
+        severity = rule.get("severity", "medium")
+        category = rule.get("category", "custom")
+        title = rule.get("title", "Custom rule violation")
+        suggestion = rule.get("suggestion", "Review code matching the custom rule.")
+        if not all(isinstance(value, str) for value in (severity, category, title, suggestion)):
+            continue
+        severity = severity.lower()
+        if severity not in SEVERITY_ORDER:
+            continue
+        try:
+            pattern = re.compile(rule["regex"])
+        except (re.error, RecursionError):
+            continue
+        patterns.append((severity, category, title, pattern, suggestion))
+    digest = hashlib.sha256(raw.encode()).hexdigest() if patterns else ""
+    return skipped, tuple(patterns), digest
 
 
-def scan_file_for_findings(path: Path, base: Path, max_size: int = 2_000_000) -> list[Finding]:
-    rel = str(path.resolve().relative_to(base) if base.is_dir() else path.name)
+def add_literal_credential_findings(
+    path: Path, rel: str, text: str, findings: list[Finding], line_starts: list[int]
+) -> None:
+    matches = iter_literal_credentials(text, allow_unquoted=allows_unquoted_assignments(path))
+    for match in matches:
+        value = text[match.start:match.end]
+        if any(rule[3].fullmatch(value) for rule in CREDENTIAL_PATTERNS):
+            continue  # The provider-specific signature reports the same value.
+        findings.append(Finding(
+            severity=match.severity,
+            category="sensitive",
+            file=rel,
+            line=line_for_index(text, match.start, line_starts),
+            title=match.title,
+            detail="A credential-like setting is assigned a literal value in source.",
+            suggestion="Move the value to runtime configuration or a secret manager and rotate it if real.",
+            evidence=f"{match.name} = [REDACTED]",
+            engine="credential_assignment",
+        ))
+
+
+def redact_finding_evidence(findings: list[Finding]) -> None:
+    sensitive_lines = {finding.line for finding in findings if finding.category == "sensitive"}
+    for finding in findings:
+        if finding.engine == "credential_assignment":
+            continue
+        if finding.line in sensitive_lines or finding.title == "High Entropy Base64 Secret":
+            finding.evidence = "[REDACTED credential evidence]"
+        else:
+            finding.evidence = redact_credentials(finding.evidence)
+
+
+def scan_file_for_findings(
+    path: Path,
+    base: Path,
+    max_size: int = 2_000_000,
+    *,
+    custom_patterns: tuple[PatternRule, ...] = (),
+) -> list[Finding]:
+    try:
+        resolved = path.resolve(strict=True)
+        rel = str(resolved.relative_to(base) if base.is_dir() else resolved.name)
+    except (OSError, ValueError, RuntimeError):
+        return []
+    if resolved != path.absolute() or not resolved.is_file():
+        return []
     suffix = path.suffix.lower()
     findings: list[Finding] = []
 
@@ -2656,7 +2557,7 @@ def scan_file_for_findings(path: Path, base: Path, max_size: int = 2_000_000) ->
     if not should_scan_file(path, max_size):
         return findings
 
-    text = read_text(path)
+    text = read_text(path, max_size=max_size)
     if text is None:
         return findings
 
@@ -2667,7 +2568,8 @@ def scan_file_for_findings(path: Path, base: Path, max_size: int = 2_000_000) ->
     _ls = _build_line_index(text)
     _sl = _split_lines(text)
 
-    add_pattern_findings(path, rel, text, findings, _ls, _sl)
+    add_literal_credential_findings(path, rel, text, findings, _ls)
+    add_pattern_findings(path, rel, text, findings, _ls, _sl, custom_patterns=custom_patterns)
     add_link_phishing_findings(path, rel, text, findings, _ls, _sl)
     add_advanced_static_findings(path, rel, text, findings, _ls, _sl)
     add_jsts_taint_findings(path, rel, text, findings, _ls, _sl)
@@ -2675,31 +2577,35 @@ def scan_file_for_findings(path: Path, base: Path, max_size: int = 2_000_000) ->
     if suffix == ".py":
         add_python_findings(path, rel, text, findings)
     add_structured_findings(path, rel, text, findings)
+    redact_finding_evidence(findings)
     apply_finding_quality(findings)
     return findings
 
 
-def _scan_cached_file(path: Path, base: Path, cache: dict, max_size: int, only_changed: bool = False) -> tuple[str, dict, list[Finding], bool]:
-    rel = str(path.resolve().relative_to(base) if base.is_dir() else path.name)
-    cached = (cache.get("files") or {}).get(rel)
-
-    if cached:
-        cached_fp = cached.get("fingerprint") or {}
-        is_hit, actual_fp = _fingerprint_matches_cache(path, cached_fp)
-        if is_hit:
-            cached_findings = [finding_from_dict(item) for item in cached.get("findings", []) if isinstance(item, dict)]
-            apply_finding_quality(cached_findings)
-            return rel, actual_fp, cached_findings, True
-        fresh = scan_file_for_findings(path, base, max_size=max_size)
-        return rel, actual_fp, fresh, False
-
-    # No cache entry – use cheap mtime+size fingerprint first, compute SHA only after scan
-    # so the file is read only once (by read_text inside scan_file_for_findings).
-    fp = file_fingerprint(path, full=False)
-    fresh = scan_file_for_findings(path, base, max_size=max_size)
-    # Upgrade fingerprint with SHA now that we've already read the file
-    fp["sha256"] = file_sha256(path)
-    return rel, fp, fresh, False
+def _scan_cached_file(path: Path, base: Path, files: dict, scan_file) -> tuple[str, dict | None, list[Finding], bool]:
+    rel = str(path.relative_to(base)) if base.is_dir() else path.name
+    cached = files.get(rel)
+    cached_fp = cached.get("fingerprint") if isinstance(cached, dict) else None
+    hit, fingerprint = _fingerprint_matches_cache(path, cached_fp if isinstance(cached_fp, dict) else {})
+    if hit:
+        try:
+            rows = cached["findings"]
+            if not isinstance(rows, list):
+                raise TypeError("Expected a list of cached findings")
+            for row in rows:
+                if not isinstance(row, dict) or not all(
+                    isinstance(row.get(key), str)
+                    for key in ("severity", "category", "file", "title", "detail", "suggestion", "evidence", "engine")
+                ) or type(row.get("line")) is not int:
+                    raise TypeError("Invalid cached finding")
+            return rel, cached, [finding_from_dict(row) for row in rows], True
+        except (KeyError, TypeError):
+            pass
+    findings = scan_file(path)
+    entry = None
+    if fingerprint["size"] >= 0 and fingerprint == file_fingerprint(path, full=False):
+        entry = {"fingerprint": fingerprint, "findings": [finding.to_dict() for finding in findings]}
+    return rel, entry, findings, False
 
 
 def scan_path(
@@ -2709,6 +2615,9 @@ def scan_path(
     use_cache: bool = True,
     only_changed: bool = False,
     workers: int | None = None,
+    *,
+    allow_custom_rules: bool = False,
+    git_forensics: bool = False,
 ) -> list[Finding]:
     return scan_path_with_cycles(
         root,
@@ -2717,6 +2626,8 @@ def scan_path(
         use_cache=use_cache,
         only_changed=only_changed,
         workers=workers,
+        allow_custom_rules=allow_custom_rules,
+        git_forensics=git_forensics,
     ).findings
 
 
@@ -2727,41 +2638,63 @@ def scan_path_with_cycles(
     use_cache: bool = True,
     only_changed: bool = False,
     workers: int | None = None,
+    *,
+    allow_custom_rules: bool = False,
+    git_forensics: bool = False,
+    cancelled: Callable[[], bool] | None = None,
 ) -> ScanResult:
-    base = Path(root).expanduser().resolve()
-    _load_config(base)
+    def check_cancelled() -> None:
+        if cancelled is not None and cancelled():
+            raise ScanCancelled("Static scan stopped")
 
-    # ---------------------------------------------------------------------------
-    # PERF: collect paths lazily – we only materialise them into a list so the
-    # worker pool can distribute the work.  iter_files itself never descends into
-    # SKIP_DIRS so this is already fast.
-    # ---------------------------------------------------------------------------
-    paths = list(iter_files(base, max_size=max_size))
-    cache = load_scan_cache(base) if use_cache else {"version": SCAN_CACHE_VERSION, "created_at": time.time(), "files": {}}
-    cache.setdefault("files", {})
+    base = Path(root).expanduser().resolve()
+    if max_size < 1:
+        raise ValueError("max_size must be positive")
+    project_dir = base.parent if base.is_file() else base
+    skipped, custom_patterns, config_digest = _load_config(project_dir, allow_custom_rules)
+    paths = []
+    for path in iter_files(base, extra_skip_dirs=skipped):
+        check_cancelled()
+        if path.suffix.lower() in BINARY_EXTENSIONS or should_scan_file(path, max_size):
+            paths.append(path)
+    check_cancelled()
+    paths.sort()
+    cache_context = {"max_size": max_size, "custom_rules": config_digest}
+    cached = load_scan_cache(base) if use_cache else {}
+    cached_files = cached.get("files", {}) if cached.get("context") == cache_context else {}
+    scan_file = partial(scan_file_for_findings, base=base, max_size=max_size, custom_patterns=custom_patterns)
+    # Keep the legacy only_changed parameter. Cached findings are included in every complete scan.
+    scan_one = partial(_scan_cached_file, base=base, files=cached_files, scan_file=scan_file) if use_cache else scan_file
 
     cpu = os.cpu_count() or 2
-    worker_count = workers or max(4, min(cpu * 2, 32))
+    worker_count = min(max(1, len(paths)), workers or max(4, min(cpu * 2, 32)))
 
     findings: list[Finding] = []
-    updates: list[tuple[str, dict, list[Finding]]] = []
     cycles: list[StaticCycleResult] = []
+    cache_hits = 0
+    updates = {}
 
-    if len(paths) <= 1 or worker_count <= 1:
-        results = [_scan_cached_file(path, base, cache, max_size, only_changed) for path in paths]
+    def collect(results: Iterable) -> None:
+        nonlocal cache_hits
+        for result in results:
+            check_cancelled()
+            if use_cache:
+                rel, entry, file_findings, hit = result
+                findings.extend(file_findings)
+                cache_hits += hit
+                if entry is not None:
+                    updates[rel] = entry
+            else:
+                findings.extend(result)
+
+    if worker_count <= 1:
+        collect(map(scan_one, paths))
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
-            futures = [
-                executor.submit(_scan_cached_file, path, base, cache, max_size, only_changed)
-                for path in paths
-            ]
-            results = [future.result() for future in concurrent.futures.as_completed(futures)]
-
-    for rel, fp, file_findings, _cache_hit in results:
-        findings.extend(file_findings)
-        updates.append((rel, fp, file_findings))
-
-    cache_hits = sum(1 for item in results if item[3])
+            pending_paths = iter(paths)
+            while batch := list(islice(pending_paths, worker_count)):
+                check_cancelled()
+                collect(executor.map(scan_one, batch))
     cycles.append(cycle_result(
         1,
         "Static collection",
@@ -2777,6 +2710,7 @@ def scan_path_with_cycles(
         ],
     ))
 
+    check_cancelled()
     findings = refine_static_findings(findings, cycles, start_cycle=2)
     apply_finding_quality(findings)
     quality_cycle = len(cycles) + 1
@@ -2808,7 +2742,9 @@ def scan_path_with_cycles(
             ],
         ))
 
-    enrich_with_git_forensics(findings, base)
+    check_cancelled()
+    if git_forensics:
+        enrich_with_git_forensics(findings, project_dir)
     apply_finding_quality(findings)
     cycles.append(cycle_result(
         len(cycles) + 1,
@@ -2817,25 +2753,22 @@ def scan_path_with_cycles(
         len(findings),
         findings,
         [
-            "Added git forensics where available and re-applied final quality scoring.",
+            "Re-applied final quality scoring."
+            + (" Added Git blame metadata where available." if git_forensics else ""),
             f"Final severity mix: {', '.join(f'{key}={value}' for key, value in summarize_findings(findings).items() if key != 'total')}.",
             *top_finding_lines(findings, 12),
         ],
     ))
 
-    if use_cache:
-        now = time.time()
-        for rel, fp, file_findings in updates:
-            cache["files"][rel] = {
-                "fingerprint": fp,
-                "seen_at": now,
-                "findings": [finding.to_dict() for finding in file_findings],
-            }
-        cache["created_at"] = cache.get("created_at") or now
-        cache["last_scan_at"] = now
-        save_scan_cache(base, cache)
-
     sorted_findings = sorted(findings, key=lambda item: (SEVERITY_ORDER.get(item.severity, 99), item.file, item.line, item.title))
+    check_cancelled()
+    if use_cache:
+        save_scan_cache(base, {
+            "version": SCAN_CACHE_VERSION,
+            "created_at": time.time(),
+            "context": cache_context,
+            "files": updates,
+        })
     return ScanResult(sorted_findings, cycles, scanned_files=len(paths), cache_hits=cache_hits)
 
 

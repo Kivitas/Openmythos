@@ -1,5 +1,7 @@
 --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
 
+cryptography>=42.0.0
+tomli>=2.0.1; python_version < "3.11"
 torch>=2.1.0
 transformers>=4.40.0
 datasets>=2.18.0

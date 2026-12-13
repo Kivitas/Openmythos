@@ -15,51 +15,18 @@ MODEL_ARCHIVE_SUFFIXES = (".tar", ".tar.gz", ".tgz")
 
 
 def build_summary_prompt(findings: list[Finding]) -> str:
+    from openmythos.core.evidence import format_evidence, prepare_findings
+    from openmythos.core.prompts import base_system_context
+
     counts = summarize_findings(findings)
-    rows = []
-    groups: dict[str, dict[str, Any]] = {}
-    severity_order = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
-    ordered = sorted(
-        findings,
-        key=lambda item: (
-            severity_order.get(item.severity.lower(), 5),
-            -float(getattr(item, "confidence", 0)),
-            item.category,
-            item.file,
-            item.line,
-        ),
+    evidence = prepare_findings(
+        [finding.to_dict() for finding in findings], include_evidence=True
     )
-    for finding in ordered:
-        group = finding.dedupe_group or f"{finding.file}:{finding.title}"
-        if group not in groups:
-            groups[group] = {
-                "severity": finding.severity,
-                "category": finding.category,
-                "title": finding.title,
-                "count": 0,
-                "confidence": getattr(finding, "confidence", 0),
-                "sample": finding,
-            }
-        groups[group]["count"] += max(1, int(getattr(finding, "occurrences", 1)))
-    group_summary = "\n".join(
-        f"{g['severity']} | {g['category']} | {g['title']} | occurrences={g['count']} | confidence={g['confidence']:.2f}"
-        for g in list(groups.values())[:40]
-    )
-    for finding in ordered[:50]:
-        rows.append(
-            f"{finding.severity} | {finding.category} | {finding.file}:{finding.line} | "
-            f"{finding.title} | confidence: {getattr(finding, 'confidence', 0):.2f} | "
-            f"evidence-level: {getattr(finding, 'evidence_level', '')} | evidence: {finding.evidence} | fix: {finding.suggestion}"
-        )
-    joined = "\n".join(rows) if rows else "No findings."
     return (
-        "Analyze these local static scanner findings for a software developer using zero-trust reasoning.\n"
-        "Prioritize real bugs, exploitable security issues, privacy issues, dependency risks, binary/script risks, and zero-day-class exploit primitives.\n"
-        "Do not claim guaranteed unknown 0-day discovery. Mark weak evidence as low confidence.\n"
-        "For each important issue include severity, category, file:line, evidence, source-to-sink or exploit path when possible, confidence, impact, and concrete fix.\n"
-        "Separate confirmed evidence, validated static inference, plausible inference, duplicate groups, and false-positive risk.\n"
-        "Return sections: Executive Summary, Top Risks, Bugs, Security, Privacy, Zero-Day-Class Candidates, Exploit Chains, Deduplication Groups, Developer Fix List, Evidence Appendix, and Metrics.\n"
-        f"Counts: {counts}\n\nDeduplication groups:\n{group_summary or 'None'}\n\nRepresentative findings:\n{joined}"
+        f"{base_system_context()}\n\n"
+        f"Static scanner counts: {counts}\n\n"
+        f"Scanner findings:\n{format_evidence(evidence)}\n\n"
+        "Summarize the highest-priority findings, uncertainties, and fixes."
     )
 
 

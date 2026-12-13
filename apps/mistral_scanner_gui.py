@@ -1,22 +1,25 @@
 from __future__ import annotations
 
 import json
+import math
 import queue
 import sys
 import threading
-from importlib.util import find_spec
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from html import escape
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QRect, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QIODevice, QRect, QSaveFile, QSignalBlocker, QTimer, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QColor, QDesktopServices, QFont, QIcon,
-    QKeyEvent, QPainter, QPen, QPixmap,
+    QKeyEvent, QKeySequence, QPainter, QPen, QPixmap, QShortcut,
 )
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
     QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy,
+    QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy,
     QSpinBox, QStyle, QStyleOptionButton, QTableWidget,
     QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
     QScrollArea,
@@ -26,14 +29,32 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from mistral_scanner.engine import Finding, scan_path_with_cycles, static_cycle_report, summarize_findings, user_data_dir
+from mistral_scanner.engine import (
+    Finding, ScanCancelled, scan_path_with_cycles, static_cycle_report,
+    summarize_findings, user_data_dir,
+)
 from mistral_scanner.reports import COPYRIGHT, DISCLAIMER, write_report
 from openmythos import CognitivePipeline, OpenmythosSettings, PipelineConfig, build_provider
-from openmythos.settings import DEFAULT_MODELS, PROVIDERS, default_model_dir
+from openmythos.settings import DEFAULT_MODELS, MODEL_OPTIONS, PROVIDERS, default_model_dir
 
 APP_VERSION = "1.0"
 LOGO_NAME   = "openmythos_logo.png"
 ICON_NAME   = "openmythos_logo.ico"
+PROVIDER_LABELS = {"openai": "OpenAI", "openrouter": "OpenRouter"}
+EMPTY_DETAILS = "Select a finding to see details. Press Enter for the full finding."
+OPENROUTER_MODEL_LIMIT = 40
+
+
+@dataclass
+class CompletedScan:
+    target: Path
+    findings: list[Finding]
+    analysis: str
+    static_cycles: list[dict]
+    ai_cycles: list[dict]
+    stopped: bool
+    ai_error: str
+    provider: str
 
 # -- Win97 system colours ------------------------------------------------------
 C_FACE      = QColor(0xD4, 0xD0, 0xC8)
@@ -69,8 +90,6 @@ W_RED       = C_RED.name()
 W_GREEN     = C_GREEN.name()
 
 WIN97_QSS = f"""
-* {{ outline: none; }}
-
 QWidget {{
     background-color: {W_FACE};
     color: {W_BTNTEXT};
@@ -221,6 +240,11 @@ QComboBox QAbstractItemView {{
     border: 2px solid {W_DKSHADOW};
     selection-background-color: {W_HILIGHT};
     selection-color: {W_HILITXT};
+}}
+
+QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus,
+QTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {{
+    border: 2px solid {W_ACTIVE};
 }}
 
 QCheckBox {{ spacing: 5px; background: transparent; color: {W_BTNTEXT}; }}
@@ -416,6 +440,8 @@ class Win97ProgressBar(QWidget):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self.setAccessibleName("Operation progress")
+        self.setAccessibleDescription("Idle")
         self._minimum = 0
         self._maximum = 100
         self._value   = 0
@@ -437,6 +463,7 @@ class Win97ProgressBar(QWidget):
                 self._marquee_timer.start(35)
             else:
                 self._marquee_timer.stop()
+        self.setAccessibleDescription("In progress" if indeterminate else "Idle")
         self.update()
 
     def setValue(self, value: int) -> None:
@@ -516,14 +543,16 @@ class Win97StatusBar(QWidget):
 
     def showMessage(self, msg: str) -> None:
         self._message = msg
+        self.setAccessibleName(msg)
+        self.setToolTip(msg)
         self.update()
 
     def clearMessage(self) -> None:
-        self._message = ""
-        self.update()
+        self.showMessage("")
 
     def setSecondary(self, text: str) -> None:
         self._secondary = text
+        self.setAccessibleDescription(text)
         self.update()
 
     def _draw_sunken_panel(self, p: QPainter, x: int, y: int, w: int, h: int) -> None:
@@ -587,6 +616,7 @@ class Win97TitleBar(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(4, 2, 4, 2)
         lbl = QLabel(title)
+        lbl.setTextFormat(Qt.TextFormat.PlainText)
         lbl.setObjectName("titleBar")
         lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         lay.addWidget(lbl)
@@ -675,6 +705,13 @@ class SettingsDialog(QDialog):
         self.resize(560, 660)
         self.setMaximumHeight(900)
         self.key_edits: dict[str, QLineEdit] = {}
+        self._active_provider: str | None = None
+        self._model_drafts = {app.settings.provider: app.settings.model}
+        self._openrouter_models: tuple[str, ...] = ()
+        self._catalog_results: queue.Queue = queue.Queue()
+        self._catalog_timer = QTimer(self)
+        self._catalog_timer.setInterval(80)
+        self._catalog_timer.timeout.connect(self._finish_model_refresh)
         self._build()
 
     def _build(self) -> None:
@@ -704,20 +741,40 @@ class SettingsDialog(QDialog):
         pf.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
         self.provider = QComboBox()
-        self.provider.addItems(list(PROVIDERS))
-        self.provider.setCurrentText(self.app.settings.provider)
-        self.provider.currentTextChanged.connect(self._provider_changed)
-
-        self.model = QLineEdit(self.app.settings.model)
-        self.model.setPlaceholderText("e.g. claude-sonnet-4-20250514")
+        for provider in PROVIDERS:
+            self.provider.addItem(PROVIDER_LABELS.get(provider, provider.title()), provider)
+        self.provider.setCurrentIndex(self.provider.findData(self.app.settings.provider))
+        self.model = QComboBox()
+        self.model.setEditable(True)
+        self.model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.model.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.model.setMinimumContentsLength(18)
+        self.model.lineEdit().setPlaceholderText("Select a recommended model or enter a model ID")
+        self.model.setToolTip("Available models depend on your provider and account.")
+        self.refresh_models_btn = w97_btn("Refresh models", min_w=110)
+        self.refresh_models_btn.setToolTip("Load the public OpenRouter model catalog.")
+        self.refresh_models_btn.clicked.connect(self._refresh_model_catalog)
+        model_selector = QWidget()
+        model_layout = QHBoxLayout(model_selector)
+        model_layout.setContentsMargins(0, 0, 0, 0)
+        model_layout.addWidget(self.model, 1)
+        model_layout.addWidget(self.refresh_models_btn)
+        self.catalog_status = QLabel("")
+        self.catalog_status.setWordWrap(True)
+        self.catalog_status.setVisible(False)
+        self.provider.currentIndexChanged.connect(self._provider_changed)
+        self._provider_changed()
 
         self.strategy = QComboBox()
         self.strategy.addItems(["Fast", "Balanced", "Deep", "Research", "Recursive"])
         self.strategy.setCurrentText(self.app.settings.strategy)
 
-        pf.addRow("Provider:", self.provider)
-        pf.addRow("Model:",    self.model)
-        pf.addRow("Strategy:", self.strategy)
+        pf.addRow("&Provider:", self.provider)
+        model_label = QLabel("&Model:")
+        model_label.setBuddy(self.model)
+        pf.addRow(model_label, model_selector)
+        pf.addRow(self.catalog_status)
+        pf.addRow("S&trategy:", self.strategy)
         root.addWidget(pg)
 
         # -- Pipeline Tuning ---------------------------------------------------
@@ -739,20 +796,15 @@ class SettingsDialog(QDialog):
 
         self.max_tokens = QSpinBox()
         self.max_tokens.setRange(100, 16000)
-        self.max_tokens.setValue(getattr(self.app, "_pipeline_max_tokens", 900))
+        self.max_tokens.setValue(self.app.settings.pipeline_max_tokens)
         self.max_tokens.setToolTip("Default max tokens (overridden per stage by stage budgets)")
 
         self.temperature = QDoubleSpinBox()
         self.temperature.setRange(0, 2)
         self.temperature.setDecimals(2)
         self.temperature.setSingleStep(0.05)
-        self.temperature.setValue(getattr(self.app, "_pipeline_temperature", 0.2))
+        self.temperature.setValue(self.app.settings.pipeline_temperature)
         self.temperature.setToolTip("Default temperature (each stage uses its own optimised value)")
-
-        self.n_loops = QSpinBox()
-        self.n_loops.setRange(1, 64)
-        self.n_loops.setValue(getattr(self.app, "_model_n_loops", 24))
-        self.n_loops.setToolTip("Internal loop iterations for the custom Mistral model (higher = deeper reasoning)")
 
         model_row = QWidget()
         ml = QHBoxLayout(model_row)
@@ -772,7 +824,6 @@ class SettingsDialog(QDialog):
         tf.addRow("Quality stop:",    self.quality)
         tf.addRow("Max tokens:",      self.max_tokens)
         tf.addRow("Temperature:",     self.temperature)
-        tf.addRow("Model loops:",     self.n_loops)
         tf.addRow("Local model:", model_row)
         root.addWidget(tg)
 
@@ -782,16 +833,20 @@ class SettingsDialog(QDialog):
         kl.setSpacing(6)
         kl.setColumnStretch(1, 1)
 
-        for i, prov in enumerate(("openai", "anthropic", "gemini", "mistral")):
-            lbl = QLabel(prov.title() + ":")
+        for i, prov in enumerate(provider for provider in PROVIDERS if provider != "local"):
+            name = PROVIDER_LABELS.get(prov, prov.title())
+            lbl = QLabel(f"{name}:")
             lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             edit = QLineEdit(self.app.settings.api_keys.get(prov, ""))
             edit.setEchoMode(QLineEdit.EchoMode.Password)
-            edit.setPlaceholderText(f"Enter {prov} API key...")
+            edit.setPlaceholderText(f"Enter {name} API key…")
+            edit.setAccessibleName(f"{name} API key")
+            lbl.setBuddy(edit)
             edit.setMinimumHeight(24)
 
             show_btn = w97_btn("Show", min_w=52)
             show_btn.setCheckable(True)
+            show_btn.setAccessibleName(f"Show or hide {name} API key")
             show_btn.setMinimumHeight(24)
             show_btn.setMaximumHeight(26)
             show_btn.toggled.connect(
@@ -807,7 +862,7 @@ class SettingsDialog(QDialog):
 
         self.save_keys = Win97CheckBox("Encrypt and save API keys to disk")
         self.save_keys.setChecked(self.app.settings.save_keys)
-        kl.addWidget(self.save_keys, 4, 0, 1, 3)
+        kl.addWidget(self.save_keys, len(self.key_edits), 0, 1, 3)
         root.addWidget(kg)
         self._add_information_group(root)
 
@@ -860,7 +915,7 @@ class SettingsDialog(QDialog):
                 if path.is_file():
                     data = json.loads(path.read_text(encoding="utf-8"))
                     return data if isinstance(data, dict) else {}
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError):
                 continue
         return {}
 
@@ -872,7 +927,9 @@ class SettingsDialog(QDialog):
             number = float(value)
         except (TypeError, ValueError):
             return 0
-        if number <= 1.0:
+        if not math.isfinite(number):
+            return 0
+        if 0.0 <= number <= 1.0:
             number *= 100.0
         return max(0, min(100, int(round(number))))
 
@@ -882,51 +939,82 @@ class SettingsDialog(QDialog):
         return "Not benchmarked" if pct == 0 and value in (None, "") else f"{pct}%"
 
     def _add_information_group(self, root: QVBoxLayout) -> None:
-        box = QGroupBox("Information")
+        box = QGroupBox("Diagnostics")
         grid = QGridLayout(box)
         grid.setColumnStretch(1, 1)
         grid.setSpacing(5)
-        counts = summarize_findings(self.app.findings)
-        total = max(1, counts.get("total", 0))
         metrics = self._benchmark_metrics()
-        zero_day = sum(1 for f in self.app.findings if f.category == "zero-day-risk")
+        memory_text = "Unavailable"
         try:
             from mistral_scanner.ai import estimate_model_memory
-            memory = estimate_model_memory(self.app._resolved_model_dir())
-            memory_text = f"{memory.get('estimated_ram_gb', 0)} GB RAM estimate"
-        except Exception:
-            memory_text = "Unavailable"
+            source = self.app._model_source()
+            if source.is_dir():
+                memory = estimate_model_memory(source)
+                if memory.get("estimated_ram_gb"):
+                    memory_text = f"{memory['estimated_ram_gb']} GB"
+        except (OSError, ValueError):
+            pass
         rows = [
-            ("Provider", self.app._provider_status_text(), None),
-            ("Findings", str(counts.get("total", 0)), counts.get("total", 0) * 100 / total),
-            ("Zero-day candidates", str(zero_day), zero_day * 100 / total),
-            ("Critical", str(counts.get("critical", 0)), counts.get("critical", 0) * 100 / total),
-            ("High", str(counts.get("high", 0)), counts.get("high", 0) * 100 / total),
-            ("Medium", str(counts.get("medium", 0)), counts.get("medium", 0) * 100 / total),
-            ("Low", str(counts.get("low", 0)), counts.get("low", 0) * 100 / total),
-            ("Pipeline max", f"{self.app.settings.strategy} / auto up to 24 loops", 100),
-            ("Reasoning cache", "Enabled", 100),
-            ("Scan cache", "SHA-256 file cache, changed files only", 100),
-            ("Static engines", "Rules + AST + taint + binary + APK + dependency", 100),
-            ("Model runtime", "HF Transformers, GGUF llama.cpp, or API", 100),
-            ("Quantization", "4-bit NF4 when supported; CPU safe mode via env", 100),
-            ("Memory estimate", memory_text, 100 if memory_text != "Unavailable" else 0),
-            ("Scientific basis", "Recurrent depth, ACT, LTI, MoE, MLA, evidence ledger", 100),
-            ("Precision", self._metric_text(metrics.get("precision")), self._metric_percent(metrics.get("precision"))),
-            ("Recall", self._metric_text(metrics.get("recall")), self._metric_percent(metrics.get("recall"))),
-            ("F1 score", self._metric_text(metrics.get("f1") or metrics.get("f1_score")), self._metric_percent(metrics.get("f1") or metrics.get("f1_score"))),
+            ("Local model memory estimate", memory_text),
+            ("Precision", self._metric_text(metrics.get("precision"))),
+            ("Recall", self._metric_text(metrics.get("recall"))),
+            ("F1 score", self._metric_text(metrics.get("f1", metrics.get("f1_score")))),
         ]
-        for row, (name, value, percent) in enumerate(rows):
+        for row, (name, value) in enumerate(rows):
             grid.addWidget(QLabel(name + ":"), row, 0)
             grid.addWidget(QLabel(value), row, 1)
-            if percent is not None:
-                bar = Win97ProgressBar()
-                bar.setRange(0, 100)
-                bar.setValue(int(max(0, min(100, percent))))
-                grid.addWidget(bar, row, 2)
         root.addWidget(box)
-    def _provider_changed(self, v: str) -> None:
-        self.model.setText(DEFAULT_MODELS.get(v, ""))
+    def _provider_changed(self) -> None:
+        if self._active_provider:
+            self._model_drafts[self._active_provider] = self.model.currentText()
+        self._active_provider = self.provider.currentData()
+        self._set_model_options(self._model_drafts.get(self._active_provider, ""))
+        is_openrouter = self._active_provider == "openrouter"
+        self.refresh_models_btn.setVisible(is_openrouter)
+        self.catalog_status.setVisible(is_openrouter and bool(self.catalog_status.text()))
+
+    def _set_model_options(self, selected: str) -> None:
+        provider = self._active_provider
+        models = tuple(model for model in MODEL_OPTIONS.get(provider, ()) if model)
+        if provider == "openrouter":
+            models = tuple(dict.fromkeys((*models, *self._openrouter_models)))
+        self.model.clear()
+        self.model.addItems(models)
+        self.model.setEditText(selected or DEFAULT_MODELS.get(provider, ""))
+
+    def _refresh_model_catalog(self) -> None:
+        if self._catalog_timer.isActive():
+            return
+        results = self._catalog_results
+
+        def fetch() -> None:
+            try:
+                from openmythos.providers.openrouter_provider import fetch_openrouter_models
+
+                results.put(fetch_openrouter_models()[:OPENROUTER_MODEL_LIMIT])
+            except Exception:
+                results.put(())
+
+        self.refresh_models_btn.setEnabled(False)
+        self.catalog_status.setText("Loading OpenRouter models…")
+        self.catalog_status.show()
+        self._catalog_timer.start()
+        threading.Thread(target=fetch, daemon=True).start()
+
+    def _finish_model_refresh(self) -> None:
+        try:
+            models = self._catalog_results.get_nowait()
+        except queue.Empty:
+            return
+        self._catalog_timer.stop()
+        self.refresh_models_btn.setEnabled(True)
+        if models:
+            self._openrouter_models = models
+            self.catalog_status.setText(f"Loaded {len(models)} recent OpenRouter models.")
+        else:
+            self.catalog_status.setText("Could not load the OpenRouter catalog. Enter a model ID or select an available option.")
+        if self._active_provider == "openrouter":
+            self._set_model_options(self.model.currentText())
 
     def _browse_model(self) -> None:
         sel = QFileDialog.getExistingDirectory(
@@ -948,37 +1036,40 @@ class SettingsDialog(QDialog):
 
     def _reset(self) -> None:
         s = OpenmythosSettings()
-        self.provider.setCurrentText(s.provider)
-        self.model.setText(s.model)
+        self._active_provider = None
+        self._model_drafts = {}
+        with QSignalBlocker(self.provider):
+            self.provider.setCurrentIndex(self.provider.findData(s.provider))
+        self._provider_changed()
         self.strategy.setCurrentText(s.strategy)
         self.max_branches.setValue(s.max_branches)
         self.quality.setValue(s.quality_threshold)
         self.local_model_dir.setText(s.local_model_dir)
-        self.max_tokens.setValue(900)
-        self.temperature.setValue(0.2)
-        self.n_loops.setValue(24)
+        self.max_tokens.setValue(s.pipeline_max_tokens)
+        self.temperature.setValue(s.pipeline_temperature)
         for e in self.key_edits.values():
             e.clear()
-        self.save_keys.setChecked(True)
+        self.save_keys.setChecked(s.save_keys)
 
     def _save(self) -> None:
         try:
-            provider = self.provider.currentText()
+            provider = self.provider.currentData()
             keys = {n: e.text().strip() for n, e in self.key_edits.items()}
-            s = self.app.settings
-            s.provider          = provider
-            s.model             = self.model.text().strip() or DEFAULT_MODELS.get(provider, "")
-            s.strategy          = self.strategy.currentText()
-            s.max_cycles        = 0
-            s.max_branches      = self.max_branches.value()
-            s.quality_threshold = self.quality.value()
-            s.local_model_dir   = self.local_model_dir.text().strip() or default_model_dir()
-            s.save_keys         = self.save_keys.isChecked()
-            s.api_keys          = keys
-            self.app._pipeline_max_tokens  = self.max_tokens.value()
-            self.app._pipeline_temperature = self.temperature.value()
-            self.app._model_n_loops        = self.n_loops.value()
-            s.normalized().save()
+            settings = replace(
+                self.app.settings,
+                provider=provider,
+                model=self.model.currentText().strip() or DEFAULT_MODELS.get(provider, ""),
+                strategy=self.strategy.currentText(),
+                max_branches=self.max_branches.value(),
+                quality_threshold=self.quality.value(),
+                local_model_dir=self.local_model_dir.text().strip() or default_model_dir(),
+                save_keys=self.save_keys.isChecked(),
+                api_keys=keys,
+                pipeline_max_tokens=self.max_tokens.value(),
+                pipeline_temperature=self.temperature.value(),
+            ).normalized()
+            settings.save()
+            self.app.settings = settings
             self.app.refresh_status()
             self.accept()
         except Exception as exc:
@@ -1020,7 +1111,8 @@ class PipelineLogDialog(QDialog):
         root.addLayout(br)
 
     def append(self, msg: str, colour: str = W_BTNTEXT) -> None:
-        self.log_view.append(f'<span style="color:{colour};">{msg}</span>')
+        safe_msg = escape(msg).replace("\n", "<br>")
+        self.log_view.append(f'<span style="color:{colour};">{safe_msg}</span>')
         sb = self.log_view.verticalScrollBar()
         sb.setValue(sb.maximum())
 
@@ -1034,6 +1126,7 @@ class PipelineLogDialog(QDialog):
 class ChatDialog(QDialog):
     def __init__(self, app: "OpenmythosScannerGui"):
         super().__init__(app)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.app     = app
         self.history: list[dict[str, str]] = []
         self._q: queue.Queue = queue.Queue()
@@ -1051,15 +1144,18 @@ class ChatDialog(QDialog):
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(4)
-        root.addWidget(Win97TitleBar(
-            f"Chat - {self.app.settings.provider.title()} / {self.app.settings.model}"))
+        provider = self.app.settings.provider
+        name = PROVIDER_LABELS.get(provider, provider.title())
+        root.addWidget(Win97TitleBar(f"Chat - {name} / {self.app.settings.model}"))
 
         self.output = QTextEdit()
         self.output.setReadOnly(True)
         root.addWidget(self.output, 1)
 
-        root.addWidget(QLabel("Message  (Enter = send,  Shift+Enter = new line):"))
         self.prompt = EnterTextEdit()
+        prompt_label = QLabel("&Message (Enter sends, Shift+Enter adds a new line)")
+        prompt_label.setBuddy(self.prompt)
+        root.addWidget(prompt_label)
         self.prompt.setFixedHeight(72)
         self.prompt.send_requested.connect(self._send)
         root.addWidget(self.prompt)
@@ -1075,13 +1171,13 @@ class ChatDialog(QDialog):
         self.status_lbl = QLabel("Ready")
         self.send_btn   = w97_btn("Send", min_w=80)
         close_btn       = w97_btn("Close", min_w=80)
-        clear_btn       = w97_btn("Clear", min_w=80)
+        self.clear_btn  = w97_btn("Clear", min_w=80)
         self.send_btn.setDefault(True)
         close_btn.clicked.connect(self.reject)
-        clear_btn.clicked.connect(self._clear)
+        self.clear_btn.clicked.connect(self._clear)
         self.send_btn.clicked.connect(self._send)
         br.addWidget(close_btn)
-        br.addWidget(clear_btn)
+        br.addWidget(self.clear_btn)
         br.addStretch(1)
         br.addWidget(self.status_lbl)
         br.addSpacing(8)
@@ -1090,9 +1186,10 @@ class ChatDialog(QDialog):
 
     def _append(self, role: str, text: str) -> None:
         colour = W_ACTIVE if role == "assistant" else W_RED if role == "error" else W_BTNTEXT
+        safe_text = escape(text).replace("\n", "<br>")
         self.output.append(
             f'<span style="color:{colour};font-weight:bold">{role.upper()}:</span> '
-            f'{text.replace(chr(10), "<br>")}<br>'
+            f'{safe_text}<br>'
         )
 
     def _send(self) -> None:
@@ -1106,38 +1203,36 @@ class ChatDialog(QDialog):
         self._append("user", text)
         self.thinking = True
         self.send_btn.setEnabled(False)
+        self.clear_btn.setEnabled(False)
         self.status_lbl.setText("Waiting...")
         self.progress.setRange(0, 0)
-        threading.Thread(target=self._worker, args=(list(self.history),), daemon=True).start()
+        context = [
+            "You are an Openmythos assistant. Help review, prioritize, and remediate scan findings.",
+        ]
+        if self.app._last_target is not None:
+            context.append(f"Findings summary: {summarize_findings(self.app.findings)}")
+            for finding in self.app.findings[:15]:
+                context.append(f"[{finding.severity.upper()}] {finding.title} in {finding.file}:{finding.line}")
+        messages = (f"{message['role'].title()}: {message['content']}" for message in self.history)
+        prompt = "\n\n".join(("\n".join(context), *messages))
+        threading.Thread(
+            target=self._worker,
+            args=(deepcopy(self.app.settings), prompt, self._q),
+            daemon=True,
+        ).start()
 
-    def _worker(self, history: list[dict[str, str]]) -> None:
+    @staticmethod
+    def _worker(settings: OpenmythosSettings, prompt: str, results: queue.Queue) -> None:
         try:
-            provider = build_provider(self.app.settings)
-            ctx: list[str] = []
-            if self.app.folder_edit.text():
-                ctx.append(f"Scan target: {self.app.folder_edit.text()}")
-            if self.app.findings:
-                ctx.append(f"Findings summary: {summarize_findings(self.app.findings)}")
-                for i, f in enumerate(self.app.findings[:15], 1):
-                    ctx.append(f"{i}. [{f.severity.upper()}] {f.title} in {f.file}:{f.line}")
-            if self.app.analysis:
-                ctx.append("Analysis:\n" + self.app.analysis[:1500])
-            preamble = (
-                "You are an Openmythos cybersecurity assistant. "
-                "Answer questions about the scan findings below.\n\n"
-                + "\n".join(ctx) + "\n\n"
-            ) if ctx else ""
-            full = preamble + "\n\n".join(
-                f"{m['role'].title()}: {m['content']}" for m in history
-            )
+            provider = build_provider(settings)
             resp = provider.generate(
-                full,
-                max_tokens=self.app._pipeline_max_tokens,
-                temperature=self.app._pipeline_temperature,
+                prompt,
+                max_tokens=settings.pipeline_max_tokens,
+                temperature=settings.pipeline_temperature,
             )
-            self._q.put(("ok", resp.text))
+            results.put(("ok", resp.text))
         except Exception as exc:
-            self._q.put(("error", str(exc)))
+            results.put(("error", str(exc)))
 
     def _drain(self) -> None:
         try:
@@ -1145,6 +1240,7 @@ class ChatDialog(QDialog):
                 kind, text = self._q.get_nowait()
                 self.thinking = False
                 self.send_btn.setEnabled(True)
+                self.clear_btn.setEnabled(True)
                 self.progress.setRange(0, 1)
                 self.progress.setValue(0)
                 if kind == "ok":
@@ -1275,15 +1371,12 @@ class OpenmythosScannerGui(QMainWindow):
         self._last_target: Path | None = None
         self._false_positives = self._load_false_positives()
         self._q: queue.Queue = queue.Queue()
-        self.scanning   = False
+        self.scanning = False
         self.stop_event = threading.Event()
-        self._pipeline_max_tokens   = 900
-        self._pipeline_temperature  = 0.2
-        self._model_n_loops         = 24
+        self._close_after_scan = False
         self._stage_log_lines: list[str] = []
         self._pipeline_log: PipelineLogDialog | None = None
         self._cycle_count = 0
-        self._total_cycles = 0
         self._static_cycles: list[dict] = []
         self._ai_cycles: list[dict] = []
 
@@ -1358,17 +1451,24 @@ class OpenmythosScannerGui(QMainWindow):
         sl = QHBoxLayout(sp)
         sl.setContentsMargins(6, 5, 6, 5)
         sl.setSpacing(4)
-        sl.addWidget(QLabel("Folder:"))
-        self.folder_edit = QLineEdit(str(Path.home()))
+        target_label = QLabel("Scan &target:")
+        self.folder_edit = QLineEdit()
+        self.folder_edit.setPlaceholderText("Enter a file or folder path")
+        self.folder_edit.returnPressed.connect(self.start_scan)
+        target_label.setBuddy(self.folder_edit)
+        sl.addWidget(target_label)
         sl.addWidget(self.folder_edit, 1)
-        browse_btn    = w97_btn("Browse...", min_w=80)
-        self.scan_btn = w97_btn("> Deep Scan", min_w=100)
-        self.stop_btn = w97_btn("Stop Stop", min_w=70)
+        self.browse_btn = w97_btn("Browse…", min_w=88)
+        browse_menu = QMenu(self.browse_btn)
+        browse_menu.addAction("Choose folder…", self.browse)
+        browse_menu.addAction("Choose file…", self.browse_file)
+        self.browse_btn.setMenu(browse_menu)
+        self.scan_btn = w97_btn("&Scan", min_w=88)
+        self.stop_btn = w97_btn("Stop", min_w=70)
         self.stop_btn.setEnabled(False)
-        browse_btn.clicked.connect(self.browse)
         self.scan_btn.clicked.connect(self.start_scan)
         self.stop_btn.clicked.connect(self.stop_scan)
-        sl.addWidget(browse_btn)
+        sl.addWidget(self.browse_btn)
         sl.addWidget(self.scan_btn)
         sl.addWidget(self.stop_btn)
         root.addWidget(sp)
@@ -1379,42 +1479,38 @@ class OpenmythosScannerGui(QMainWindow):
         ol = QHBoxLayout(op)
         ol.setContentsMargins(6, 4, 6, 4)
         ol.setSpacing(6)
-        self.use_ai = Win97CheckBox("Multi-pass looped AI analysis")
-        self.use_ai.setChecked(True)
-        self.use_ai.stateChanged.connect(self.refresh_status)
+        self.use_ai = Win97CheckBox("Include &AI review")
+        self.use_ai.setToolTip("Review findings using the selected local model or API provider.")
         self.provider_label = QLabel("")
         self.provider_label.setObjectName("providerLabel")
+        self.provider_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.provider_label.setWordWrap(True)
         self.count_label = QLabel("")
         self.stage_label = QLabel("")
         self.stage_label.setObjectName("stageLabel")
+        self.stage_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.stage_label.setWordWrap(True)
         self.cycle_label = QLabel("")
         self.cycle_label.setObjectName("cycleLabel")
         ol.addWidget(self.use_ai)
-        ol.addSpacing(8)
-        ol.addWidget(self.provider_label)
-        ol.addStretch(1)
-        ol.addWidget(self.cycle_label)
-        ol.addSpacing(4)
-        ol.addWidget(self.stage_label)
-        ol.addSpacing(6)
-        ol.addWidget(self.count_label)
-        ol.addSpacing(6)
-        log_btn      = w97_btn("Loop Log", min_w=75)
+        ol.addWidget(self.provider_label, 1)
+        log_btn      = w97_btn("Scan Log", min_w=75)
         self.chat_btn = w97_btn("Chat", min_w=70)
-        settings_btn  = w97_btn("Settings...", min_w=85)
+        self.settings_btn = w97_btn("Settings…", min_w=85)
         log_btn.clicked.connect(self._open_pipeline_log)
         self.chat_btn.clicked.connect(self.open_chat)
-        settings_btn.clicked.connect(self.open_settings)
+        self.settings_btn.clicked.connect(self.open_settings)
         ol.addWidget(log_btn)
         ol.addWidget(self.chat_btn)
-        ol.addWidget(settings_btn)
+        ol.addWidget(self.settings_btn)
         root.addWidget(op)
 
         # Table
         self.table = QTableWidget(0, 5)
+        self.table.setAccessibleName("Scan findings")
         self.table.setHorizontalHeaderLabels(["Severity", "Category", "File", "Line", "Finding"])
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.setAlternatingRowColors(False)
         self.table.setShowGrid(True)
         self.table.verticalHeader().setVisible(False)
@@ -1430,48 +1526,62 @@ class OpenmythosScannerGui(QMainWindow):
         self.table.setColumnWidth(1, 125)
         self.table.setColumnWidth(3, 70)
         self.table.itemSelectionChanged.connect(self.show_selected)
-        self.table.cellDoubleClicked.connect(lambda _r, _c: self.open_detail())
-        root.addWidget(self.table, 1)
+        self.table.itemActivated.connect(self.open_detail)
 
-        # Filters + finding actions
+        # Filters
         fp = QFrame()
         fp.setObjectName("raisedPanel")
         fl = QHBoxLayout(fp)
         fl.setContentsMargins(6, 4, 6, 4)
         fl.setSpacing(6)
-        fl.addWidget(QLabel("Severity:"))
-        self.severity_filter = w97_combo(115, 130)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Search findings")
+        self.search_edit.setAccessibleName("Search findings")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.textChanged.connect(self.apply_filters)
+        find_shortcut = QShortcut(QKeySequence.StandardKey.Find, self)
+        find_shortcut.activated.connect(self.search_edit.setFocus)
+        fl.addWidget(self.search_edit, 1)
+        self.severity_filter = w97_combo(100, 130)
         self.severity_filter.addItems(["All", "critical", "high", "medium", "low", "info"])
         self.severity_filter.currentTextChanged.connect(self.apply_filters)
-        fl.addWidget(self.severity_filter)
-        fl.addWidget(QLabel("Category:"))
-        self.category_filter = w97_combo(155, 190)
+        self.category_filter = w97_combo(125, 190)
         self.category_filter.addItem("All")
         self.category_filter.currentTextChanged.connect(self.apply_filters)
-        fl.addWidget(self.category_filter)
-        fl.addWidget(QLabel("Evidence:"))
-        self.evidence_filter = w97_combo(185, 220)
+        self.evidence_filter = w97_combo(155, 220)
         self.evidence_filter.addItems(["All", "High confidence", "Evidence-backed", "Hide false positives"])
         self.evidence_filter.currentTextChanged.connect(self.apply_filters)
-        fl.addWidget(self.evidence_filter)
-        fl.addStretch(1)
-        open_btn = w97_btn("Open File", min_w=82)
-        copy_btn = w97_btn("Copy", min_w=62)
-        fp_btn = w97_btn("Mark FP", min_w=75)
-        hist_btn = w97_btn("History", min_w=70)
-        open_btn.setToolTip("Open the selected finding's folder.")
-        copy_btn.setToolTip("Copy the selected finding details.")
-        fp_btn.setToolTip("Mark the selected finding as a false positive.")
-        hist_btn.setToolTip("Show recent scan history.")
-        open_btn.clicked.connect(self.open_file_location)
-        copy_btn.clicked.connect(self.copy_finding)
-        fp_btn.clicked.connect(self.mark_false_positive)
-        hist_btn.clicked.connect(self.open_scan_history)
-        fl.addWidget(open_btn)
-        fl.addWidget(copy_btn)
-        fl.addWidget(fp_btn)
-        fl.addWidget(hist_btn)
+        for label, control in (
+            ("S&everity:", self.severity_filter),
+            ("Cate&gory:", self.category_filter),
+            ("E&vidence:", self.evidence_filter),
+        ):
+            filter_label = QLabel(label)
+            filter_label.setBuddy(control)
+            fl.addWidget(filter_label)
+            fl.addWidget(control)
         root.addWidget(fp)
+        root.addWidget(self.table, 1)
+
+        # Finding actions
+        actions = QHBoxLayout()
+        actions.addWidget(self.count_label)
+        actions.addStretch(1)
+        self.open_btn = w97_btn("Open folder", min_w=82)
+        self.copy_btn = w97_btn("Copy finding", min_w=85)
+        self.fp_btn = w97_btn("Mark false positive", min_w=132)
+        hist_btn = w97_btn("History", min_w=70)
+        hist_btn.setToolTip("Show recent scan history.")
+        self.open_btn.setToolTip("Open the selected finding's folder.")
+        self.open_btn.clicked.connect(self.open_file_location)
+        self.copy_btn.clicked.connect(self.copy_finding)
+        self.fp_btn.clicked.connect(self.mark_false_positive)
+        hist_btn.clicked.connect(self.open_scan_history)
+        for button in (self.open_btn, self.copy_btn, self.fp_btn):
+            button.setEnabled(False)
+            actions.addWidget(button)
+        actions.addWidget(hist_btn)
+        root.addLayout(actions)
 
         # Detail pane
         df = QFrame()
@@ -1479,11 +1589,12 @@ class OpenmythosScannerGui(QMainWindow):
         dfl = QVBoxLayout(df)
         dfl.setContentsMargins(2, 2, 2, 2)
         self.detail = QTextEdit()
+        self.detail.setAccessibleName("Finding details")
         self.detail.setReadOnly(True)
         self.detail.setFixedHeight(110)
         self.detail.setFrameStyle(QFrame.Shape.NoFrame.value)
         self.detail.setFont(QFont("Courier New", 8))
-        self.detail.setPlainText("Select a finding to see details.  Double-click for full detail view.")
+        self.detail.setPlainText(EMPTY_DETAILS)
         dfl.addWidget(self.detail)
         root.addWidget(df)
 
@@ -1494,6 +1605,8 @@ class OpenmythosScannerGui(QMainWindow):
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
         pb_row.addWidget(self.progress, 1)
+        pb_row.addWidget(self.stage_label)
+        pb_row.addWidget(self.cycle_label)
         root.addLayout(pb_row)
 
         # Bottom toolbar
@@ -1505,25 +1618,28 @@ class OpenmythosScannerGui(QMainWindow):
         about_btn  = w97_btn("About",  min_w=65)
         github_btn = w97_btn("GitHub", min_w=65)
         about_btn.clicked.connect(self.open_about)
-        github_btn.clicked.connect(lambda: open_url("https://www.github.com/kivitas"))
+        github_btn.clicked.connect(lambda: open_url("https://github.com/Kivitas/Openmythos"))
         bl.addWidget(about_btn)
         bl.addWidget(github_btn)
         bl.addStretch(1)
-        clear_btn = w97_btn("Clear", min_w=65)
-        clear_btn.clicked.connect(self.clear)
-        bl.addWidget(clear_btn)
-        bl.addSpacing(6)
+        self.clear_btn = w97_btn("Clear results", min_w=85)
+        self.clear_btn.setEnabled(False)
+        self.clear_btn.clicked.connect(self.clear)
+        bl.addWidget(self.clear_btn)
+        self.export_btn = w97_btn("Export report…", min_w=100)
+        self.export_btn.setEnabled(False)
+        export_menu = QMenu(self.export_btn)
         for label, suffix in (
-            ("Export TXT",  ".txt"),
-            ("Export JSON", ".json"),
-            ("Export MD",   ".md"),
-            ("Export HTML", ".html"),
-            ("Export PDF",  ".pdf"),
-            ("Export SARIF", ".sarif"),
+            ("Text (.txt)", ".txt"),
+            ("JSON (.json)", ".json"),
+            ("Markdown (.md)", ".md"),
+            ("HTML (.html)", ".html"),
+            ("PDF (.pdf)", ".pdf"),
+            ("SARIF (.sarif)", ".sarif"),
         ):
-            b = w97_btn(label, min_w=85)
-            b.clicked.connect(lambda _checked=False, s=suffix: self.export(s))
-            bl.addWidget(b)
+            export_menu.addAction(label, lambda _checked=False, s=suffix: self.export(s))
+        self.export_btn.setMenu(export_menu)
+        bl.addWidget(self.export_btn)
         root.addWidget(bt)
 
         # Status bar
@@ -1555,54 +1671,54 @@ class OpenmythosScannerGui(QMainWindow):
         return user_data_dir() / "scan_history.json"
 
     def _load_false_positives(self) -> set[str]:
-        path = user_data_dir() / "false_positives.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return set()
-        return {str(item) for item in data} if isinstance(data, list) else set()
-
-    def _save_false_positives(self) -> None:
         path = self._false_positive_path()
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(sorted(self._false_positives), indent=2), encoding="utf-8")
-        except OSError as exc:
-            self._show_status(f"Could not save false-positive list: {exc}")
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        return {item for item in data if isinstance(item, str)} if isinstance(data, list) else set()
 
-    def _save_scan_history(self, target: Path, findings: list[Finding]) -> None:
+    @staticmethod
+    def _write_json(path: Path, data: list) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(data, indent=2).encode("utf-8")
+        target = QSaveFile(str(path))
+        if not target.open(QIODevice.OpenModeFlag.WriteOnly):
+            raise OSError(target.errorString())
+        if target.write(payload) != len(payload) or not target.commit():
+            raise OSError(target.errorString())
+
+    def _save_scan_history(
+        self, target: Path, findings: list[Finding], provider: str, outcome: str,
+    ) -> None:
         path = self._history_path()
         try:
             existing = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             existing = []
         if not isinstance(existing, list):
             existing = []
         existing.insert(0, {
             "target": str(target),
-            "provider": self._provider_status_text(),
+            "provider": provider,
+            "outcome": outcome,
             "findings": summarize_findings(findings),
         })
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(existing[:50], indent=2), encoding="utf-8")
+            self._write_json(path, existing[:50])
         except OSError as exc:
             self._show_status(f"Could not save scan history: {exc}")
 
     def _refresh_category_filter(self) -> None:
-        current = self.category_filter.currentText() if hasattr(self, "category_filter") else "All"
+        current = self.category_filter.currentText()
         categories = sorted({finding.category for finding in self.all_findings})
-        self.category_filter.blockSignals(True)
-        self.category_filter.clear()
-        self.category_filter.addItem("All")
-        self.category_filter.addItems(categories)
-        if current == "All" or current in categories:
-            self.category_filter.setCurrentText(current)
+        with QSignalBlocker(self.category_filter):
+            self.category_filter.clear()
+            self.category_filter.addItems(["All", *categories])
+            if current in categories:
+                self.category_filter.setCurrentText(current)
         longest = max([len(item) for item in ["All", *categories]], default=3)
-        popup_width = max(190, min(320, 18 + longest * 8))
-        self.category_filter.setMinimumWidth(min(210, popup_width))
-        self.category_filter.view().setMinimumWidth(popup_width)
-        self.category_filter.blockSignals(False)
+        self.category_filter.view().setMinimumWidth(max(190, min(320, 18 + longest * 8)))
 
     def apply_filters(self) -> None:
         if not hasattr(self, "severity_filter"):
@@ -1610,6 +1726,7 @@ class OpenmythosScannerGui(QMainWindow):
         severity = self.severity_filter.currentText()
         category = self.category_filter.currentText()
         evidence = self.evidence_filter.currentText()
+        terms = self.search_edit.text().casefold().split()
         filtered: list[Finding] = []
         for finding in self.all_findings:
             finding.false_positive = self._finding_signature(finding) in self._false_positives
@@ -1623,85 +1740,51 @@ class OpenmythosScannerGui(QMainWindow):
                 continue
             if evidence == "Hide false positives" and finding.false_positive:
                 continue
+            if terms:
+                text = f"{finding.title} {finding.category} {finding.file} {finding.detail}".casefold()
+                if not all(term in text for term in terms):
+                    continue
             filtered.append(finding)
         self.populate(filtered)
 
     def refresh_status(self) -> None:
-        if self.settings.provider == "local" and any(v.strip() for v in self.settings.api_keys.values()):
-            md = self._resolved_model_dir(extract_archives=False)
-            if not self._local_model_ready(md, extract_archives=False):
-                self._switch_to_saved_api_provider()
         self.provider_label.setText(self._provider_status_text())
         ready = self.settings.provider != "local" and bool(self.settings.api_key())
-        self.chat_btn.setEnabled(ready)
+        self.chat_btn.setEnabled(ready and not self.scanning)
         self.chat_btn.setVisible(ready)
 
     def _provider_status_text(self) -> str:
-        ai_checked = getattr(self, "use_ai", None)
-        if ai_checked is not None and not ai_checked.isChecked():
-            return "Static scanner only  |  AI off"
-        if self.settings.provider == "local":
-            md = self._resolved_model_dir(extract_archives=False)
-            if self._local_model_ready(md, extract_archives=False):
-                model_name = self.settings.model.strip() or md.name or "local model"
-                return f"Local  |  {model_name}  |  {self.settings.strategy}  |  auto loops"
-            return "No AI provider  |  static scan only"
+        provider = self.settings.provider
+        if provider == "local":
+            source = self._model_source()
+            if self._local_model_ready(source):
+                model_name = self.settings.model.strip() or source.name or "local model"
+                return f"Local model · {model_name}"
+            return "No AI provider configured"
+        name = PROVIDER_LABELS.get(provider, provider.title())
         if not self.settings.api_key():
-            return f"No {self.settings.provider.title()} API key  |  static scan only"
-        model_name = self.settings.model.strip() or DEFAULT_MODELS.get(self.settings.provider, "")
-        return f"{self.settings.provider.title()}  |  {model_name}  |  {self.settings.strategy}  |  auto loops"
+            return f"No {name} API key"
+        model_name = self.settings.model.strip() or DEFAULT_MODELS.get(provider, "")
+        return f"{name} · {model_name}"
 
-    def _resolved_model_dir(self, extract_archives: bool = True) -> Path:
-        d = Path(self.settings.local_model_dir).expanduser()
-        source = d if d.is_absolute() else ROOT / d
+    def _model_source(self) -> Path:
+        source = Path(self.settings.local_model_dir)
         try:
-            from mistral_scanner.ai import resolve_local_model_source
-            return resolve_local_model_source(source, extract_archives=extract_archives)
-        except Exception:
-            return source
+            source = source.expanduser()
+        except RuntimeError:
+            pass
+        return source if source.is_absolute() else ROOT / source
 
-    def _local_model_ready(self, source: Path | None = None, *, extract_archives: bool = True) -> bool:
+    @staticmethod
+    def _local_model_ready(source: Path) -> bool:
         try:
             from mistral_scanner.ai import is_local_model_source_ready
-            target = source if source is not None else self._resolved_model_dir(extract_archives=extract_archives)
-            return is_local_model_source_ready(target, extract_archives=extract_archives)
-        except Exception:
+            return is_local_model_source_ready(source, extract_archives=False)
+        except (OSError, ValueError):
             return False
 
-    def _local_runtime_ready(self, resolved: Path | None = None) -> tuple[bool, str]:
-        target = resolved if resolved is not None else self._resolved_model_dir()
-        if target.is_dir() and any(target.glob("*.gguf")):
-            missing = ["llama_cpp"] if find_spec("llama_cpp") is None else []
-            return (
-                False,
-                "Missing: llama-cpp-python.\n\n"
-                "Install the full local-model runtime with:\n"
-                "python -m pip install -r requirements.txt\n\n"
-                "Or install the prebuilt CPU wheel directly:\n"
-                "python -m pip install --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu llama-cpp-python",
-            ) if missing else (True, "")
-        missing = [n for n in ("torch", "transformers") if find_spec(n) is None]
-        return (
-            False,
-            "Missing: " + ", ".join(missing) + "\n\n"
-            "Install the full local-model runtime with:\n"
-            "python -m pip install -r requirements.txt",
-        ) if missing else (True, "")
-
-    def _switch_to_saved_api_provider(self) -> bool:
-        seen: set[str] = set()
-        for prov in (self.settings.provider, "anthropic", "gemini", "openai", "mistral"):
-            if prov in seen or prov == "local":
-                continue
-            seen.add(prov)
-            if self.settings.api_keys.get(prov, "").strip():
-                self.settings.provider = prov
-                self.settings.model    = DEFAULT_MODELS.get(prov, self.settings.model)
-                self.settings.normalized().save()
-                return True
-        return False
-
-    def _format_ai_cycle_report(self, result) -> tuple[str, list[dict]]:
+    @staticmethod
+    def _format_ai_cycle_report(result) -> tuple[str, list[dict]]:
         cycles: list[dict] = []
         lines = ["AI Multi-Pass Cycle Log", ""]
         for stage in result.stages:
@@ -1733,38 +1816,8 @@ class OpenmythosScannerGui(QMainWindow):
             lines.append("No AI cycles were executed.")
         return "\n".join(lines).strip(), cycles
 
-    def _ai_ready(self) -> bool:
-        if self.settings.provider == "local":
-            md = self._resolved_model_dir()
-            if not self._local_model_ready(md):
-                if self._switch_to_saved_api_provider() and self.settings.api_key():
-                    self.refresh_status()
-                    return True
-                QMessageBox.critical(self, "Model missing",
-                    f"Local model files were not found in:\n{Path(self.settings.local_model_dir).expanduser()}\n\n"
-                    "Put model files in models/mistral, choose a .tar/.tar.gz/.tgz model archive, "
-                    "or choose an API provider in Settings.")
-                return False
-            ok, msg = self._local_runtime_ready(md)
-            if not ok:
-                if self._switch_to_saved_api_provider() and self.settings.api_key():
-                    self.refresh_status()
-                    return True
-                QMessageBox.critical(self, "Runtime missing", msg)
-                return False
-            self.settings.local_model_dir = str(md)
-            return True
-        if not self.settings.api_key():
-            if self._switch_to_saved_api_provider() and self.settings.api_key():
-                self.refresh_status()
-                return True
-            QMessageBox.critical(self, "API key missing",
-                f"Enter a {self.settings.provider.title()} API key in Settings.")
-            return False
-        return True
-
     def _open_pipeline_log(self) -> None:
-        if self._pipeline_log is None or not self._pipeline_log.isVisible():
+        if self._pipeline_log is None:
             self._pipeline_log = PipelineLogDialog(self)
         self._pipeline_log.log_view.clear()
         if self._stage_log_lines:
@@ -1790,7 +1843,7 @@ class OpenmythosScannerGui(QMainWindow):
             "For multi-pass AI analysis, download a Mistral-family model from "
             "https://mistral.ai/news/announcing-mistral-7b/ and put the extracted model files in models/mistral. "
             "You can also choose the full .tar, .tar.gz, or .tgz archive in Settings, and Openmythos will unpack it into its app cache. "
-            "The other option is entering an OpenAI, Anthropic, Gemini, or Mistral API key in Settings.\n\n"
+            "You can also select a hosted provider in Settings and enter its API key.\n\n"
             "If a company is testing this product: the developer is open to being rescued from the certificate-budget lifestyle. "
             "Job emails are welcome, and the inbox is waiting with suspiciously professional enthusiasm.\n\n"
             "Tiny legal note: local builds are still unsigned; Windows SmartScreen and macOS Gatekeeper may still complain. "
@@ -1805,102 +1858,137 @@ class OpenmythosScannerGui(QMainWindow):
         if sel:
             self.folder_edit.setText(sel)
 
+    def browse_file(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Select file", self.folder_edit.text() or str(Path.home()),
+        )
+        if selected:
+            self.folder_edit.setText(selected)
+
     def start_scan(self) -> None:
         if self.scanning:
             return
-        target = Path(self.folder_edit.text()).expanduser()
-        if not target.exists():
-            QMessageBox.critical(self, "Path not found", str(target))
+        entered = self.folder_edit.text().strip()
+        if not entered:
+            self._show_status("Choose a file or folder to scan.")
+            self.folder_edit.setFocus()
             return
-        use_ai = self.use_ai.isChecked()
-        if use_ai and not self._ai_ready():
+        try:
+            target = Path(entered).expanduser().resolve(strict=True)
+            if not (target.is_file() or target.is_dir()):
+                raise ValueError("Choose a regular file or folder.")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._show_status(str(exc))
+            self.folder_edit.setFocus()
             return
-        self.clear()
+
+        settings = deepcopy(self.settings) if self.use_ai.isChecked() else None
+        if settings and settings.provider == "local":
+            settings.local_model_dir = str(self._model_source())
         self.scanning = True
         self.stop_event.clear()
         self._stage_log_lines.clear()
-        self._static_cycles = []
-        self._ai_cycles = []
+        if self._pipeline_log:
+            self._pipeline_log.log_view.clear()
         self._cycle_count = 0
-        self._total_cycles = 0
-        self.scan_btn.setEnabled(False)
+        self.cycle_label.clear()
+        self._set_scan_controls()
         self.stop_btn.setEnabled(True)
         self.progress.setRange(0, 0)
         self._show_status("Scanning files...")
-        if self._pipeline_log:
-            self._pipeline_log.log_view.clear()
-        threading.Thread(target=self._scan_worker, args=(target, use_ai), daemon=True).start()
+        self.stage_label.setText("Static scan")
+        threading.Thread(target=self._scan_worker, args=(target, settings), daemon=True).start()
 
     def stop_scan(self) -> None:
+        if not self.scanning or self.stop_event.is_set():
+            return
         self.stop_event.set()
-        self._show_status("Stopping...")
+        self.stop_btn.setEnabled(False)
+        self.stage_label.setText("Stopping…")
+        self._show_status("Stopping after the current operation…")
 
-    def _scan_worker(self, target: Path, use_ai: bool) -> None:
+    def closeEvent(self, event) -> None:
+        if self.scanning:
+            self._close_after_scan = True
+            self.stop_scan()
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def _scan_worker(self, target: Path, settings: OpenmythosSettings | None) -> None:
         try:
-            self._q.put(("status", "Scanning for findings..."))
-            scan_result = scan_path_with_cycles(target, use_cache=True, only_changed=True)
+            scan_result = scan_path_with_cycles(
+                target, use_cache=True, only_changed=True, cancelled=self.stop_event.is_set,
+            )
             findings = scan_result.findings
             static_cycles = [cycle.to_dict() for cycle in scan_result.cycles]
-            static_report = static_cycle_report(scan_result.cycles)
-            self._q.put(("static_cycles", static_cycles, static_report))
-            if use_ai:
-                self._q.put(("status", f"Found {len(findings)} findings - starting AI looped analysis..."))
-            else:
-                self._q.put(("status", f"Static scan complete: {len(findings)} findings"))
-
-            if self.stop_event.is_set():
-                self._q.put(("done", target, findings, static_report, True))
-                return
-
-            analysis = static_report
-            if use_ai:
-                config = PipelineConfig(
-                    strategy=self.settings.strategy,
-                    max_branches=self.settings.max_branches,
-                    quality_threshold=self.settings.quality_threshold,
-                    max_tokens=self._pipeline_max_tokens,
-                    temperature=self._pipeline_temperature,
-                )
-
-                def _progress(msg: str) -> None:
-                    self._q.put(("stage", msg))
-
-                def _run_ai_pipeline():
-                    provider = build_provider(self.settings)
-                    self._q.put(("status", f"AI analysis using {provider.name} / {provider.model}..."))
-                    pipeline = CognitivePipeline(provider, config, progress=_progress)
-                    return pipeline.run(
-                        [f.to_dict() for f in findings],
-                        context=str(target),
-                        base_path=target,
-                    )
-
-                try:
-                    result = _run_ai_pipeline()
-                except (FileNotFoundError, RuntimeError, OSError) as exc:
-                    if self.settings.provider == "local" and self._switch_to_saved_api_provider() and self.settings.api_key():
-                        self._q.put(("status", f"Local model failed ({exc}); falling back to {self.settings.provider.title()} API..."))
-                        result = _run_ai_pipeline()
-                    else:
-                        raise
-
-                ai_report, ai_cycles = self._format_ai_cycle_report(result)
-                self._q.put(("ai_cycles", ai_cycles, ai_report))
-                analysis = (
-                    static_report
-                    + f"\n\n{'='*60}\n\n"
-                    + result.final_text
-                    + f"\n\n{'='*60}\n\n"
-                    + ai_report
-                    + f"\n\n{'-'*60}\n"
-                    + f"Stopped  : {result.stopped_reason}\n"
-                    + f"Scores   : {result.final_scores}\n"
-                    + f"Tokens   : {result.total_tokens_used}"
-                )
-            self._q.put(("done", target, findings, analysis, False))
+            analysis = static_cycle_report(scan_result.cycles)
+        except ScanCancelled:
+            self._q.put(("cancelled",))
+            return
         except Exception as exc:
-            import traceback
-            self._q.put(("error", f"{exc}\n\n{traceback.format_exc()}"))
+            self._q.put(("error", str(exc)))
+            return
+
+        self._q.put(("static_cycles", static_cycles, analysis))
+        provider_name = "Static scan"
+        ai_error = ""
+        ai_cycles: list[dict] = []
+        if settings and findings and not self.stop_event.is_set():
+            try:
+                result, model_name = self._review_findings(settings, findings)
+                ai_report, ai_cycles = self._format_ai_cycle_report(result)
+                self._q.put(("ai_cycles", ai_report))
+                analysis += (
+                    f"\n\n{'=' * 60}\n\n{result.final_text}\n\n"
+                    f"{'=' * 60}\n\n{ai_report}\n\n"
+                    f"Stopped  : {result.stopped_reason}\n"
+                    f"Scores   : {result.final_scores}\n"
+                    f"Tokens   : {result.total_tokens_used}"
+                )
+                provider_name = model_name
+            except ScanCancelled:
+                pass
+            except Exception as exc:
+                if not self.stop_event.is_set():
+                    ai_error = f"AI review failed: {exc}"
+                    analysis += f"\n\n{ai_error}"
+        self._q.put(("done", CompletedScan(
+            target, findings, analysis, static_cycles, ai_cycles,
+            self.stop_event.is_set(), ai_error, provider_name,
+        )))
+
+    def _review_findings(self, settings: OpenmythosSettings, findings: list[Finding]):
+        def progress(msg: str) -> None:
+            if self.stop_event.is_set():
+                raise ScanCancelled
+            self._q.put(("stage", msg))
+
+        if settings.provider == "local":
+            if not self._local_model_ready(Path(settings.local_model_dir)):
+                raise FileNotFoundError("Choose a local model folder or archive in Settings.")
+        elif not settings.api_key():
+            name = PROVIDER_LABELS.get(settings.provider, settings.provider.title())
+            raise ValueError(f"Enter a {name} API key in Settings.")
+        provider = build_provider(settings)
+        name = PROVIDER_LABELS.get(provider.name, provider.name.title())
+        model_name = f"{name} / {provider.model}" if provider.model else name
+        self._q.put(("status", f"Reviewing findings with {model_name}…"))
+        if self.stop_event.is_set():
+            raise ScanCancelled
+        config = PipelineConfig(
+            strategy=settings.strategy,
+            max_cycles=settings.max_cycles,
+            max_branches=settings.max_branches,
+            quality_threshold=settings.quality_threshold,
+            max_tokens=settings.pipeline_max_tokens,
+            temperature=settings.pipeline_temperature,
+        )
+        pipeline = CognitivePipeline(provider, config, progress=progress)
+        result = pipeline.run([finding.to_dict() for finding in findings])
+        if self.stop_event.is_set():
+            raise ScanCancelled
+        return result, model_name
 
     def _drain_queue(self) -> None:
         try:
@@ -1908,16 +1996,17 @@ class OpenmythosScannerGui(QMainWindow):
                 item = self._q.get_nowait()
                 tag  = item[0]
                 if tag == "status":
-                    self._show_status(item[1])
-                    if self.scanning:
-                        line = f"[status] {item[1]}"
-                        self._stage_log_lines.append(line)
-                        if self._pipeline_log and self._pipeline_log.isVisible():
-                            self._pipeline_log.append(line, W_GRAYED)
+                    if not self.stop_event.is_set():
+                        self._show_status(item[1])
+                    line = f"[status] {item[1]}"
+                    self._stage_log_lines.append(line)
+                    if self._pipeline_log and self._pipeline_log.isVisible():
+                        self._pipeline_log.append(line, W_GRAYED)
                 elif tag == "stage":
                     msg = item[1]
-                    self.stage_label.setText(msg)
-                    self._show_status(f"Loop: {msg}")
+                    if not self.stop_event.is_set():
+                        self.stage_label.setText(msg)
+                        self._show_status(f"Review: {msg}")
                     line = f"> {msg}"
                     self._stage_log_lines.append(line)
                     self._cycle_count += 1
@@ -1927,7 +2016,6 @@ class OpenmythosScannerGui(QMainWindow):
                         self._pipeline_log.append(line, colour)
                 elif tag == "static_cycles":
                     cycles, report = item[1], item[2]
-                    self._static_cycles = cycles
                     for cycle in cycles:
                         line = (
                             f"> Static cycle {cycle.get('cycle')}: {cycle.get('stage')} "
@@ -1941,51 +2029,78 @@ class OpenmythosScannerGui(QMainWindow):
                     if self._pipeline_log and self._pipeline_log.isVisible():
                         self._pipeline_log.append(report, W_BTNTEXT)
                 elif tag == "ai_cycles":
-                    cycles, report = item[1], item[2]
-                    self._ai_cycles = cycles
+                    report = item[1]
+                    self._stage_log_lines.append(report)
                     if self._pipeline_log and self._pipeline_log.isVisible():
                         self._pipeline_log.append("\n" + report, W_ACTIVE)
-                elif tag == "error":
+                elif tag in {"error", "cancelled"}:
                     self._finish_scan()
-                    self._show_status("Scan failed - see error dialog")
-                    QMessageBox.critical(self, "Scan failed", item[1])
+                    self.cycle_label.clear()
+                    if tag == "cancelled":
+                        self.stage_label.setText("Stopped")
+                        self._show_status("Scan stopped")
+                    else:
+                        self.stage_label.setText("Scan failed")
+                        self._show_status("Scan failed")
+                        if not self._close_after_scan:
+                            QMessageBox.critical(self, "Scan failed", item[1])
                 elif tag == "done":
-                    _, _tgt, findings, analysis, stopped = item
-                    self._finish_scan()
-                    self.findings     = findings
-                    self.all_findings = findings
-                    self._last_target = _tgt
-                    self.analysis     = analysis
-                    self._refresh_category_filter()
-                    self.apply_filters()
-                    self._save_scan_history(_tgt, findings)
-                    s = summarize_findings(findings)
-                    prefix = "Stopped - " if stopped else ""
-                    self._show_status_with_counts(
-                        f"{prefix}{s['total']} findings  ({self._cycle_count} cycles completed)",
-                        s,
-                    )
-                    self.stage_label.setText("Done")
-                    self.cycle_label.setText(f"[{self._cycle_count} cycles]")
-                    if analysis:
-                        self.detail.setPlainText(analysis)
-                    done_line = f"OK Scan complete - {self._cycle_count} cycles - {s['total']} findings"
-                    self._stage_log_lines.append(done_line)
-                    if self._pipeline_log and self._pipeline_log.isVisible():
-                        self._pipeline_log.append("\n" + done_line, W_GREEN)
+                    self._show_completed_scan(item[1])
         except queue.Empty:
             pass
 
+    def _show_completed_scan(self, result: CompletedScan) -> None:
+        self.findings = self.all_findings = result.findings
+        self._last_target = result.target
+        self.analysis = result.analysis
+        self._static_cycles = result.static_cycles
+        self._ai_cycles = result.ai_cycles
+        self._finish_scan()
+        self._refresh_category_filter()
+        self.apply_filters()
+        outcome, colour = "Scan complete", W_GREEN
+        if result.stopped:
+            outcome, colour = "Stopped after static scan", W_GRAYED
+        elif result.ai_error:
+            outcome, colour = "Static scan complete · AI review failed", W_RED
+            self._stage_log_lines.append(result.ai_error)
+            if self._pipeline_log and self._pipeline_log.isVisible():
+                self._pipeline_log.append(result.ai_error, W_RED)
+        self._save_scan_history(result.target, result.findings, result.provider, outcome)
+        counts = summarize_findings(result.findings)
+        summary = f"{outcome} · {counts['total']} findings"
+        self._show_status_with_counts(summary, counts)
+        self.stage_label.setText(outcome)
+        self._cycle_count = len(result.static_cycles) + len(result.ai_cycles)
+        self.cycle_label.setText(f"{self._cycle_count} cycles")
+        self._stage_log_lines.append(summary)
+        if self._pipeline_log and self._pipeline_log.isVisible():
+            self._pipeline_log.append(summary, colour)
+        if not result.stopped:
+            self.progress.setValue(1)
+            self.progress.setAccessibleDescription(outcome)
+
+    def _set_scan_controls(self) -> None:
+        for control in (self.scan_btn, self.browse_btn, self.folder_edit, self.use_ai, self.settings_btn):
+            control.setEnabled(not self.scanning)
+        has_results = self._last_target is not None and not self.scanning
+        self.export_btn.setEnabled(has_results)
+        self.clear_btn.setEnabled(has_results)
+        self.refresh_status()
+
     def _finish_scan(self) -> None:
         self.scanning = False
-        self.scan_btn.setEnabled(True)
+        self._set_scan_controls()
         self.stop_btn.setEnabled(False)
         self.progress.setRange(0, 1)
         self.progress.setValue(0)
+        if self._close_after_scan:
+            QTimer.singleShot(0, self.close)
 
     # -- Table -----------------------------------------------------------------
 
     def populate(self, findings: list[Finding]) -> None:
+        previous = self.selected_finding()
         self.display_findings = findings
         SEV_BG: dict[str, QColor] = {
             "critical": QColor(0xFF, 0xCC, 0xCC),
@@ -1993,18 +2108,31 @@ class OpenmythosScannerGui(QMainWindow):
             "medium":   QColor(0xFF, 0xFA, 0xCC),
             "low":      C_WINDOW,
         }
-        self.table.setSortingEnabled(False)
-        self.table.setRowCount(len(findings))
-        for row, f in enumerate(findings):
-            for col, val in enumerate([f.severity, f.category, f.file, str(f.line), f.title]):
-                item = QTableWidgetItem(val)
-                item.setData(Qt.ItemDataRole.UserRole, row)
-                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                item.setBackground(SEV_BG.get(str(f.severity).lower(), C_WINDOW))
-                item.setForeground(C_BTNTEXT)
-                self.table.setItem(row, col, item)
-        self.table.setSortingEnabled(True)
-        self.count_label.setText(f"{len(findings)} findings")
+        with QSignalBlocker(self.table):
+            self.table.setSortingEnabled(False)
+            self.table.clearSelection()
+            self.table.clearContents()
+            self.table.setRowCount(len(findings))
+            selected_item = None
+            for row, finding in enumerate(findings):
+                values = (finding.severity, finding.category, finding.file, finding.line, finding.title)
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem()
+                    item.setData(Qt.ItemDataRole.DisplayRole, value)
+                    item.setData(Qt.ItemDataRole.UserRole, row)
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    item.setBackground(SEV_BG.get(finding.severity.lower(), C_WINDOW))
+                    item.setForeground(C_BTNTEXT)
+                    self.table.setItem(row, column, item)
+                    if finding is previous and column == 0:
+                        selected_item = item
+            self.table.setSortingEnabled(True)
+            if selected_item is not None:
+                self.table.setCurrentItem(selected_item)
+        total = len(self.all_findings)
+        count = len(findings)
+        self.count_label.setText(f"{count} of {total} findings" if count < total else f"{count} findings")
+        self.show_selected()
 
     def selected_finding(self) -> Finding | None:
         items = self.table.selectedItems()
@@ -2015,7 +2143,11 @@ class OpenmythosScannerGui(QMainWindow):
 
     def show_selected(self) -> None:
         f = self.selected_finding()
+        for button in (self.open_btn, self.copy_btn, self.fp_btn):
+            button.setEnabled(f is not None)
+        self.fp_btn.setText("Unmark false positive" if f and f.false_positive else "Mark false positive")
         if not f:
+            self.detail.setPlainText(self.analysis or EMPTY_DETAILS)
             return
         lines = [
             f"{f.severity.upper()} | {f.category.upper()} | engine: {f.engine}",
@@ -2042,12 +2174,9 @@ class OpenmythosScannerGui(QMainWindow):
         SettingsDialog(self).exec()
 
     def open_chat(self) -> None:
-        if self.settings.provider == "local":
-            self._switch_to_saved_api_provider()
-            self.refresh_status()
         if self.settings.provider == "local" or not self.settings.api_key():
             QMessageBox.critical(self, "Chat unavailable",
-                "Enter an API key in Settings before using Chat.")
+                "Choose a hosted provider and enter its API key in Settings to use Chat.")
             return
         ChatDialog(self).exec()
 
@@ -2056,13 +2185,21 @@ class OpenmythosScannerGui(QMainWindow):
 
     def open_file_location(self) -> None:
         finding = self.selected_finding()
-        if not finding:
+        if not finding or self._last_target is None:
             QMessageBox.information(self, "No selection", "Select a finding first.")
             return
-        base = self._last_target or Path(self.folder_edit.text()).expanduser()
-        target = (base / finding.file).resolve()
-        folder = target.parent if target.is_file() or target.suffix else target
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+        base = self._last_target.parent if self._last_target.is_file() else self._last_target
+        try:
+            target = (base / finding.file).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            self._show_status("The finding's file is no longer available.")
+            return
+        if not target.is_relative_to(base):
+            self._show_status("The finding's path is outside the scanned project.")
+            return
+        folder = target if target.is_dir() else target.parent
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            self._show_status(f"Could not open {folder}")
 
     def copy_finding(self) -> None:
         finding = self.selected_finding()
@@ -2086,32 +2223,40 @@ class OpenmythosScannerGui(QMainWindow):
             QMessageBox.information(self, "No selection", "Select a finding first.")
             return
         sig = self._finding_signature(finding)
-        self._false_positives.add(sig)
-        finding.false_positive = True
-        self._save_false_positives()
+        marked = not finding.false_positive
+        updated = self._false_positives | {sig} if marked else self._false_positives - {sig}
+        try:
+            self._write_json(self._false_positive_path(), sorted(updated))
+        except OSError as exc:
+            self._show_status(f"Could not save false-positive list: {exc}")
+            return
+        self._false_positives = updated
         self.apply_filters()
-        self._show_status("Marked false positive")
+        self._show_status("Marked false positive" if marked else "Removed false-positive mark")
 
     def open_scan_history(self) -> None:
         path = self._history_path()
         try:
             history = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             history = []
         rows = []
         for item in history[:25] if isinstance(history, list) else []:
+            if not isinstance(item, dict):
+                continue
             counts = item.get("findings", {})
+            if not isinstance(counts, dict):
+                counts = {}
             rows.append(
                 f"{item.get('target', '')}\n"
-                f"  {item.get('provider', '')}\n"
+                f"  {item.get('provider', '')} · {item.get('outcome', 'Scan complete')}\n"
                 f"  total={counts.get('total', 0)} critical={counts.get('critical', 0)} high={counts.get('high', 0)} medium={counts.get('medium', 0)} low={counts.get('low', 0)}"
             )
         QMessageBox.information(self, "Scan History", "\n\n".join(rows) if rows else "No scan history yet.")
 
     def export(self, suffix: str) -> None:
-        export_findings = self.all_findings or self.findings
-        if not export_findings:
-            QMessageBox.information(self, "No findings", "Run a scan before exporting.")
+        if self._last_target is None or self.scanning:
+            QMessageBox.information(self, "No report available", "Complete a scan before exporting.")
             return
         filters = {
             ".md":   "Markdown report (*.md)",
@@ -2133,8 +2278,8 @@ class OpenmythosScannerGui(QMainWindow):
         try:
             written = write_report(
                 Path(path),
-                export_findings,
-                self.folder_edit.text(),
+                self.all_findings,
+                self._last_target,
                 self.analysis,
                 static_cycles=self._static_cycles,
                 ai_cycles=self._ai_cycles,
@@ -2144,17 +2289,24 @@ class OpenmythosScannerGui(QMainWindow):
             QMessageBox.critical(self, "Export failed", str(exc))
 
     def clear(self) -> None:
+        if self.scanning:
+            return
         self.findings     = []
         self.all_findings = []
         self.display_findings = []
         self.analysis     = ""
+        self._last_target = None
         self._static_cycles = []
         self._ai_cycles = []
+        self._cycle_count = 0
+        self._stage_log_lines.clear()
+        if self._pipeline_log:
+            self._pipeline_log.log_view.clear()
         self.table.setRowCount(0)
-        self.detail.setPlainText("Select a finding to see details.  Double-click for full detail view.")
+        self.show_selected()
         self.count_label.setText("")
-        if hasattr(self, "category_filter"):
-            self._refresh_category_filter()
+        self._refresh_category_filter()
+        self._set_scan_controls()
         self.stage_label.setText("")
         self.cycle_label.setText("")
         self.progress.setRange(0, 1)

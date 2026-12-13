@@ -37,8 +37,8 @@ class LocalProvider(BaseProvider):
     def generate(self, prompt: str, max_tokens: int = 800, temperature: float = 0.2) -> ProviderResponse:
         from mistral_scanner.ai import is_local_model_source_ready, resolve_local_model_source
         resolved = resolve_local_model_source(self.local_model_dir)
-        if not is_local_model_source_ready(self.local_model_dir):
-            raise FileNotFoundError(f"Local model files were not found in {Path(self.local_model_dir).expanduser()}")
+        if not is_local_model_source_ready(resolved, extract_archives=False):
+            raise FileNotFoundError(f"Local model files were not found at {Path(self.local_model_dir).expanduser()}")
         self._ensure_loaded(resolved)
         from mistral_scanner.ai import generate_with_loaded_model
         text = generate_with_loaded_model(

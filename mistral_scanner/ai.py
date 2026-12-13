@@ -120,6 +120,18 @@ def is_model_archive(path: str | Path) -> bool:
     return Path(path).name.lower().endswith(MODEL_ARCHIVE_SUFFIXES)
 
 
+def _is_gguf_file(path: Path) -> bool:
+    return path.suffix.lower() == ".gguf" and path.is_file()
+
+
+def _gguf_files(source: Path) -> list[Path]:
+    if _is_gguf_file(source):
+        return [source]
+    if source.is_dir():
+        return sorted(path for path in source.iterdir() if _is_gguf_file(path))
+    return []
+
+
 def _archive_cache_dir(archive: Path) -> Path:
     import hashlib
 
@@ -175,7 +187,7 @@ def _find_extracted_model_root(root: Path) -> Path:
         if (path / "config.json").is_file():
             return path
     for path in dirs:
-        if any(path.glob("*.gguf")):
+        if _gguf_files(path):
             return path
     return root
 
@@ -199,21 +211,22 @@ def is_local_model_source_ready(model_dir: str | Path, *, extract_archives: bool
     if source.is_file() and is_model_archive(source) and not extract_archives:
         return True
     resolved = resolve_local_model_source(model_dir, extract_archives=extract_archives)
-    return resolved.is_dir() and (
-        (resolved / "config.json").is_file()
-        or any(resolved.glob("*.gguf"))
-    )
+    return (resolved / "config.json").is_file() or bool(_gguf_files(resolved))
 
 
 def estimate_model_memory(model_dir: str | Path, quantization_bits: int = 16) -> dict[str, float | str]:
     resolved = resolve_local_model_source(model_dir)
+    paths = _gguf_files(resolved)
+    if resolved.is_dir():
+        paths.extend(resolved.glob("*.safetensors"))
+        paths.extend(resolved.glob("*.bin"))
     weight_bytes = 0
-    for pattern in ("*.safetensors", "*.bin", "*.gguf"):
-        for path in resolved.glob(pattern):
-            try:
+    for path in paths:
+        try:
+            if path.is_file():
                 weight_bytes += path.stat().st_size
-            except OSError:
-                pass
+        except OSError:
+            pass
     if weight_bytes == 0:
         return {"weights_gb": 0.0, "estimated_ram_gb": 0.0, "mode": "missing"}
     factor = 1.35
@@ -286,7 +299,7 @@ def load_local_mistral(model_dir: str | Path) -> Any:
     - pad_token fallback to eos_token
     """
     resolved = resolve_local_model_source(model_dir)
-    gguf_files = sorted(resolved.glob("*.gguf"))
+    gguf_files = _gguf_files(resolved)
     if gguf_files:
         log.info("Loading GGUF model via llama.cpp: %s", gguf_files[0])
         return GGUFLoadedModel(gguf_files[0])
@@ -452,7 +465,8 @@ def generate_with_loaded_model(
     sampling for creative vs deterministic output.
     """
     if isinstance(loaded, GGUFLoadedModel):
-        formatted_prompt = f"<s>[INST] {prompt} [/INST]"
+        # llama.cpp adds the beginning-of-sequence token from the model metadata.
+        formatted_prompt = f"[INST] {prompt} [/INST]"
         return loaded.generate(formatted_prompt, max_new_tokens=max_new_tokens, temperature=temperature)
 
     import torch

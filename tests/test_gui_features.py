@@ -12,7 +12,7 @@ pytest.importorskip("PyQt6")
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QLabel
+from PyQt6.QtWidgets import QApplication, QLabel, QPushButton
 
 from mistral_scanner.engine import Finding
 
@@ -207,5 +207,30 @@ def test_gui_keeps_custom_model_when_openrouter_catalog_refreshes(monkeypatch, t
     assert saved.model == custom
     assert saved.pipeline_max_tokens == 1200
     assert not saved.api_key()
+    window.close()
+    app.processEvents()
+
+
+def test_gui_can_select_and_save_a_gguf_file(monkeypatch, tmp_path):
+    from apps import mistral_scanner_gui as gui
+
+    monkeypatch.setenv("OPENMYTHOS_SETTINGS", str(tmp_path / "settings.json"))
+    selected = tmp_path / "selected.GGUF"
+    selected.write_bytes(b"GGUF fixture")
+
+    def choose_model(_parent, _title, _location, filters):
+        assert "*.gguf" in filters and "*.tar.gz" in filters
+        return str(selected), filters
+
+    monkeypatch.setattr(gui.QFileDialog, "getOpenFileName", choose_model)
+    app = _app()
+    window = gui.OpenmythosScannerGui()
+    settings = gui.SettingsDialog(window)
+    next(button for button in settings.findChildren(QPushButton) if button.text() == "Model file...").click()
+    assert settings.local_model_dir.text() == str(selected)
+    settings._save()
+
+    assert gui.OpenmythosSettings.load().local_model_dir == str(selected)
+    assert window.provider_label.text() == "Local model · selected.GGUF"
     window.close()
     app.processEvents()

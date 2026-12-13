@@ -2,7 +2,9 @@ from pathlib import Path
 import io
 import json
 import struct
+import sys
 import tarfile
+from types import SimpleNamespace
 import zipfile
 
 import pytest
@@ -191,6 +193,33 @@ def test_local_model_tar_archive_blocks_traversal(tmp_path: Path, monkeypatch):
     resolved = resolve_local_model_source(archive)
     assert (resolved / "config.json").is_file()
     assert not (tmp_path / "evil.txt").exists()
+
+
+def test_local_provider_loads_the_selected_gguf_file_once(tmp_path, monkeypatch):
+    from mistral_scanner.ai import estimate_model_memory, is_local_model_source_ready
+
+    selected = tmp_path / "selected.GGUF"
+    selected.write_bytes(b"GGUF fixture")
+    (tmp_path / "alternative.gguf").write_bytes(b"another GGUF fixture")
+    loaded_paths = []
+
+    class FakeLlama:
+        def __init__(self, *, model_path, **kwargs):
+            loaded_paths.append(Path(model_path))
+
+        def __call__(self, prompt, **kwargs):
+            assert prompt.startswith("[INST] ")
+            return {"choices": [{"text": "local review"}]}
+
+    monkeypatch.setitem(sys.modules, "llama_cpp", SimpleNamespace(Llama=FakeLlama))
+    assert is_local_model_source_ready(selected, extract_archives=False)
+    assert is_local_model_source_ready(tmp_path)
+    assert estimate_model_memory(selected)["mode"] == "16-bit estimate"
+
+    provider = LocalProvider(model="local", local_model_dir=str(selected))
+    assert provider.generate("Review the notes").text == "local review"
+    assert provider.generate("Summarize the notes").text == "local review"
+    assert loaded_paths == [selected]
 
 
 def test_full_build_collects_llama_cpp(monkeypatch):

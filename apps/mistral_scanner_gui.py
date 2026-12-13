@@ -811,14 +811,14 @@ class SettingsDialog(QDialog):
         ml.setContentsMargins(0, 0, 0, 0)
         ml.setSpacing(3)
         self.local_model_dir = QLineEdit(self.app.settings.local_model_dir)
-        self.local_model_dir.setPlaceholderText("Model folder or .tar/.tar.gz/.tgz archive")
+        self.local_model_dir.setPlaceholderText("Model folder, GGUF file, or archive")
         browse_btn = w97_btn("Folder...", min_w=70)
         browse_btn.clicked.connect(self._browse_model)
-        archive_btn = w97_btn("Archive...", min_w=75)
-        archive_btn.clicked.connect(self._browse_model_archive)
+        model_file_btn = w97_btn("Model file...", min_w=75)
+        model_file_btn.clicked.connect(self._browse_model_file)
         ml.addWidget(self.local_model_dir, 1)
         ml.addWidget(browse_btn)
-        ml.addWidget(archive_btn)
+        ml.addWidget(model_file_btn)
 
         tf.addRow("Max branches:",    self.max_branches)
         tf.addRow("Quality stop:",    self.quality)
@@ -948,7 +948,7 @@ class SettingsDialog(QDialog):
         try:
             from mistral_scanner.ai import estimate_model_memory
             source = self.app._model_source()
-            if source.is_dir():
+            if source.is_dir() or source.suffix.lower() == ".gguf":
                 memory = estimate_model_memory(source)
                 if memory.get("estimated_ram_gb"):
                     memory_text = f"{memory['estimated_ram_gb']} GB"
@@ -1024,12 +1024,12 @@ class SettingsDialog(QDialog):
         if sel:
             self.local_model_dir.setText(sel)
 
-    def _browse_model_archive(self) -> None:
+    def _browse_model_file(self) -> None:
         sel, _ = QFileDialog.getOpenFileName(
             self,
-            "Select local model archive",
+            "Select a GGUF model or model archive",
             self.local_model_dir.text() or str(Path.home()),
-            "Model archives (*.tar *.tar.gz *.tgz);;All files (*)",
+            "Local model files (*.gguf *.GGUF *.tar *.tar.gz *.tgz);;All files (*)",
         )
         if sel:
             self.local_model_dir.setText(sel)
@@ -1966,7 +1966,7 @@ class OpenmythosScannerGui(QMainWindow):
 
         if settings.provider == "local":
             if not self._local_model_ready(Path(settings.local_model_dir)):
-                raise FileNotFoundError("Choose a local model folder or archive in Settings.")
+                raise FileNotFoundError("Choose a local model folder, GGUF file, or archive in Settings.")
         elif not settings.api_key():
             name = PROVIDER_LABELS.get(settings.provider, settings.provider.title())
             raise ValueError(f"Enter a {name} API key in Settings.")

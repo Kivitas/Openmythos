@@ -188,7 +188,7 @@ models/mistral/model.safetensors.index.json
 models/mistral/model-00001-of-00003.safetensors
 ```
 
-GGUF low-end option:
+For GGUF, select the `.gguf` weights with **Settings → Model file...** or put them in the configured model folder.
 
 ```text
 models/mistral/your-model.Q4_K_M.gguf
@@ -208,7 +208,7 @@ your-mistral-model.tar.gz
 your-mistral-model.tgz
 ```
 
-If your model download is a `.tar`, `.tar.gz`, or `.tgz` file, you do not have to extract it manually. Open Settings, click `Archive...`, select the full archive, and Openmythos will extract it into its app cache before local multi-pass analysis.
+Use **Settings → Model file...** for a `.tar`, `.tar.gz`, or `.tgz` archive. Openmythos extracts it into its app cache before local AI review.
 
 CPU safe mode:
 

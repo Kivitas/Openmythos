@@ -120,7 +120,7 @@ Platform notes:
 
 - Windows: use Python 3.10, 3.11, or 3.12. If `llama-cpp-python` tries to compile instead of downloading a wheel, run `python -m pip install --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu llama-cpp-python`.
 - macOS: install Xcode command line tools with `xcode-select --install` if a package needs compilation. Apple Silicon users should use a native arm64 Python.
-- Linux: install Python venv support and Qt/XCB packages listed below. If a package compiles locally, install your distro's `build-essential`, `cmake`, and Python development headers.
+- Linux: install Python venv support and the [Qt system libraries](setup.md#2-install-python-and-qt-system-support). If a package compiles locally, install your distro's `build-essential`, `cmake`, and Python development headers.
 - GPU Torch builds change by platform and driver. For NVIDIA CUDA, AMD ROCm, or Apple acceleration, use the official PyTorch install selector after creating the virtual environment.
 
 ## Build Modes

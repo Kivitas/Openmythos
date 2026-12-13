@@ -154,7 +154,7 @@ Debian or Ubuntu:
 
 ```bash
 sudo apt update
-sudo apt install python3 python3-venv python3-pip libxcb-cursor0
+sudo apt install python3 python3-venv python3-pip libegl1 libgl1 libxcb-cursor0 libxkbcommon0
 ```
 
 Fedora:
@@ -272,7 +272,7 @@ Reinstall Python and check **Add Python to PATH** during installation.
 
 ### PyQt6 fails on Linux
 
-Install the Qt/XCB package listed above for your distro, then reinstall dependencies.
+Install the Qt system libraries listed above for your distro, then reinstall the Python dependencies.
 
 ### SmartScreen or Gatekeeper still appears
 
